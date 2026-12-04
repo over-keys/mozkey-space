@@ -40,6 +40,7 @@ class MozkeyReleaseVersionTest(unittest.TestCase):
         (1, 0, 0, '101.0.0'),
         (1, 1, 0, '101.1.0'),
         (1, 1, 1, '101.1.1'),
+        (1, 2, 0, '101.2.0'),
         (155, 255, 65535, '255.255.65535'),
     ]:
       with self.subTest(version=(major, minor, patch)):

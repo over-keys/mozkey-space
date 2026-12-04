@@ -42,13 +42,13 @@ class ToolchainDiagnosticTest(unittest.TestCase):
 
     def test_product_push_uses_same_commit_reusable_candidate_without_release(self):
         text = (ROOT / '.github/workflows/windows-integration-build.yml').read_text()
-        self.assertIn("branches: ['integration/upstream-1.1.0']", text)
+        self.assertIn("branches: ['integration/upstream-1.2.0']", text)
         self.assertIn("github.repository == 'over-keys/mozkey-space'", text)
-        self.assertIn("github.ref == 'refs/heads/integration/upstream-1.1.0'", text)
+        self.assertIn("github.ref == 'refs/heads/integration/upstream-1.2.0'", text)
         self.assertIn("github.event_name == 'push'", text)
         self.assertIn('contents: read', text)
         self.assertIn('uses: ./.github/workflows/windows-release-candidate.yml', text)
-        self.assertIn("release_version: '1.1.0'", text)
+        self.assertIn("release_version: '1.2.0'", text)
         for forbidden in ('secrets:', 'contents: write', 'workflow_dispatch', 'actions: write', 'gh-release'):
             self.assertNotIn(forbidden, text)
         candidate = (ROOT / '.github/workflows/windows-release-candidate.yml').read_text()
@@ -67,11 +67,12 @@ class ToolchainDiagnosticTest(unittest.TestCase):
             candidate_runs = not diagnostic_runs
             self.assertNotEqual(diagnostic_runs, candidate_runs)
 
-    def test_candidate_and_diagnostic_share_one_component_definition(self):
+    def test_candidate_does_not_inherit_the_legacy_diagnostic_pin(self):
         candidate = (ROOT / '.github/workflows/windows-release-candidate.yml').read_text()
         diagnostic_entry = (ROOT / 'tools/diagnostics/Prepare-ToolchainComparison.ps1').read_text()
         shared = (ROOT / 'tools/release/Prepare-WindowsToolchain.ps1').read_text()
-        self.assertIn('Prepare-WindowsToolchain.ps1 -Case llvm20-msvc1444', candidate)
+        self.assertNotIn('Prepare-WindowsToolchain.ps1', candidate)
+        self.assertIn('python build_tools/update_deps.py', candidate)
         self.assertIn('Prepare-WindowsToolchain.ps1" -Case $Case', diagnostic_entry)
         self.assertNotIn('Microsoft.VisualStudio.Component.VC.', candidate)
         self.assertNotIn('Microsoft.VisualStudio.Component.VC.', diagnostic_entry)

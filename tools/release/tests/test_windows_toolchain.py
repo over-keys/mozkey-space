@@ -52,28 +52,21 @@ class WindowsToolchainTest(unittest.TestCase):
             with self.subTest(env=env), mock.patch.dict(os.environ, {'BAZEL_VC_FULL_VERSION': '14.44.35207'}, clear=True), mock.patch.dict(sys.modules, {'vs_util': vs}), mock.patch.object(vs, 'get_vs_env_vars', return_value=env), mock.patch.object(sys, 'path', sys.path.copy()), self.assertRaises(AssertionError):
                 exec(compile(code, '<workflow activation check>', 'exec'), {})
 
-    def test_x64_workflows_share_explicit_vs2022_pin_without_bypassing_checks(self):
+    def test_x64_workflows_use_the_upstream_llvm22_dependency_without_bypasses(self):
         offline = (ROOT / '.github/workflows/secure-offline.yaml').read_text()
         candidate = (ROOT / '.github/workflows/windows-release-candidate.yml').read_text()
-        helper = (ROOT / 'tools/release/Select-Windows2022X64Toolchain.ps1').read_text()
-        config = offline.split('  config_tests:', 1)[1].split('  binary_check:', 1)[0]
-        binary = offline.split('  binary_check:', 1)[1]
-        pin = 'run: ./tools/release/Select-Windows2022X64Toolchain.ps1'
-        for workflow in (config, binary, candidate):
-            self.assertIn('windows-2022', workflow)
-            self.assertIn(pin, workflow)
+        updates = (ROOT / 'src/build_tools/update_deps.py').read_text()
+        for arch in ('x86_64', 'aarch64'):
+            self.assertIn(f'llvmorg-22.1.8/clang+llvm-22.1.8-{arch}-pc-windows-msvc.tar.xz', updates)
+        for workflow in (offline, candidate):
+            self.assertIn('windows-2025', workflow)
+            self.assertIn('python build_tools/update_deps.py', workflow)
+            self.assertNotIn('Select-Windows2022X64Toolchain.ps1', workflow)
             self.assertNotIn('_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH', workflow)
-        self.assertLess(config.index(pin), config.index('bazelisk test'))
-        self.assertLess(binary.index(pin), binary.index('bazelisk build'))
-        self.assertLess(candidate.index(pin), candidate.index('- name: Build Qt for release'))
-        self.assertIn("if: matrix.arch == 'x64'", candidate)
         self.assertIn('runner: windows-11-arm', candidate)
-        self.assertIn('//config:stats_config_util_test //config:config_handler_test', config)
-        self.assertIn('Check MSI-extracted network DLL imports', binary)
-        self.assertIn('Check MSI-extracted string markers', binary)
-        self.assertIn("-version '[17.0,18.0)'", helper)
-        self.assertIn(r'^14\.44\.[0-9]+$', helper)
-        self.assertIn("$env:PROCESSOR_ARCHITECTURE -cne 'AMD64'", helper)
+        self.assertIn('//config:stats_config_util_test //config:config_handler_test', offline)
+        self.assertIn('Check MSI-extracted network DLL imports', offline)
+        self.assertIn('Check MSI-extracted string markers', offline)
 
     def test_x64_toolset_activation_uses_selected_version_and_fails_closed(self):
         helper = (ROOT / 'tools/release/Select-Windows2022X64Toolchain.ps1').read_text()
@@ -88,28 +81,12 @@ class WindowsToolchainTest(unittest.TestCase):
             with self.subTest(actual=actual), mock.patch.dict(os.environ, {'BAZEL_VC_FULL_VERSION': '14.44.35207'}, clear=True), mock.patch.dict(sys.modules, {'vs_util': vs}), mock.patch.object(vs, 'get_vs_env_vars', return_value={'VCTOOLSVERSION': actual}), mock.patch.object(sys, 'path', sys.path.copy()), self.assertRaises(AssertionError):
                 exec(compile(code, '<x64 workflow activation check>', 'exec'), {})
 
-    def test_rules_cc_arm64_uses_real_target_environment(self):
+    def test_rules_cc_keeps_upstream_x86_and_arm64_configurations(self):
         patch = (ROOT / 'src/bazel/rules_cc_windows_cc_configure.bzl.patch').read_text()
-        additions = [line[1:] for line in patch.splitlines()
-                     if line.startswith('+') and not line.startswith('+++')]
-        start = additions.index('    if target_arch == "arm64":')
-        # Execute the actual new routing branch, not a duplicate implementation.
-        code = ('def route(repository_ctx, vc_path, target_arch):\n' +
-                '\n'.join(additions[start:start + 2]) + '\n    return "original-x64-path"\n')
-        native_env = {'LIB': r'VC\Tools\MSVC\14.44.35207\lib\arm64;SDK\um\arm64'}
-        setup = mock.Mock(return_value=native_env)
-        namespace = {'setup_vc_env_vars': setup}
-        exec(code, namespace)
-        self.assertEqual(namespace['route']('ctx', 'VC', 'arm64'), native_env)
-        setup.assert_called_once_with('ctx', 'VC', architecture='amd64_arm64')
-        self.assertEqual(namespace['route']('ctx', 'VC', 'x86'), 'original-x64-path')
-        self.assertEqual(namespace['route']('ctx', 'VC', 'x64'), 'original-x64-path')
-        setup.assert_called_once()
-        command = next(line.strip().removeprefix('cmd = ') for line in additions
-                       if line.strip().startswith('cmd = '))
-        self.assertEqual(eval(command, {}, dict(vcvars_script='vcvarsall.bat', architecture='amd64_arm64', winsdk_version='', vcvars_ver='-vcvars_ver=14.44.35207')),
-                         '"vcvarsall.bat" amd64_arm64  -vcvars_ver=14.44.35207')
-        self.assertIn('architecture = "amd64"):', patch)
+        self.assertIn('msvc_vars_x86 = _get_msvc_vars(repository_ctx, paths, "x86", msvc_vars_x64)', patch)
+        self.assertIn('_get_clang_cl_vars(repository_ctx, paths, msvc_vars_x86, "x86")', patch)
+        self.assertIn('_get_msvc_vars(repository_ctx, paths, "arm64", msvc_vars_x64)', patch)
+        self.assertIn('version = "0.2.22"', (ROOT / 'src/MODULE.bazel').read_text())
 
     def test_native_probe_compiles_links_runs_and_rejects_failures(self):
         spec = importlib.util.spec_from_file_location('arm64_probe', ROOT / 'tools/release/verify_windows_arm64_toolchain.py')
@@ -153,38 +130,24 @@ class WindowsToolchainTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {'PROCESSOR_ARCHITECTURE': 'AMD64'}, clear=True), self.assertRaises(RuntimeError):
             probe.verify()
 
-    def test_matching_atl_is_verified_before_expensive_qt_build(self):
+    def test_native_forwarder_is_built_before_expensive_qt_build(self):
         text = (ROOT / '.github/workflows/windows-release-candidate.yml').read_text()
-        self.assertLess(text.index('run: ./tools/release/Prepare-WindowsToolchain.ps1'), text.index('python tools/release/verify_windows_arm64_toolchain.py'))
-        text += (ROOT / 'tools/release/Prepare-WindowsToolchain.ps1').read_text()
-        self.assertLess(text.index('python tools/release/verify_windows_arm64_toolchain.py'), text.index('- name: Build Qt for release'))
-        self.assertIn('Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL.ARM64', text)
-        self.assertIn("'atlmfc/include/atlbase.h'", text)
-        self.assertIn('atlmfc/lib/$arch/atls.lib', text)
-        self.assertIn("@('x86', 'x64', 'arm64')", text)
-        self.assertIn('Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64', text)
-        self.assertIn("'Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL'", text)
-        for lib in ('libcmt.lib', 'oldnames.lib', 'libcpmt.lib', 'libvcruntime.lib', 'msvcrt.lib', 'msvcprt.lib', 'vcruntime.lib'):
-            self.assertIn(lib, text)
-        self.assertIn("'--norestart'", text)
-        self.assertLess(text.index('bazelisk build //win32/tip:mozc_tip64x'), text.index('- name: Build Qt for release'))
-        self.assertIn('ARM64X forwarder toolchain verification failed.', text)
-        self.assertIn('build:windows_env --action_env=BAZEL_VC_FULL_VERSION', (ROOT / 'src/.bazelrc').read_text())
-
-    def test_workflow_pin_is_arm64_only_and_before_qt(self):
-        text = (ROOT / '.github/workflows/windows-release-candidate.yml').read_text()
-        pin = text.index('- name: Select LLVM 20 compatible native ARM64 MSVC toolset')
-        qt = text.index('- name: Build Qt for release target architecture')
-        self.assertLess(pin, qt)
-        step = text[pin:qt]
+        marker = '- name: Verify ARM64X forwarder toolchain before Qt'
+        start = text.index(marker)
+        end = text.index('- name: Build Qt for release')
+        self.assertLess(start, end)
+        step = text[start:end]
         self.assertIn("if: matrix.arch == 'arm64'", step)
-        shared = (ROOT / 'tools/release/Prepare-WindowsToolchain.ps1').read_text()
-        self.assertIn("^14\\.44\\.[0-9]+$", shared)
-        self.assertIn('-Case llvm20-msvc1444', step)
-        self.assertIn('BAZEL_VC_FULL_VERSION=$($selected.Name)', shared)
-        self.assertIn('MSVC toolset activation verification failed.', shared)
-        self.assertNotIn('_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH', text)
+        self.assertIn('bazelisk build //win32/tip:mozc_tip64x', step)
+        self.assertIn('ARM64X forwarder toolchain verification failed.', step)
 
+    def test_candidate_build_preserves_architecture_and_security_gates(self):
+        text = (ROOT / '.github/workflows/windows-release-candidate.yml').read_text()
+        self.assertIn('EXPECTED_HOST_ARCH', text)
+        self.assertIn('check_no_network_imports.py', text)
+        self.assertIn('check_no_network_strings.py', text)
+        self.assertIn('runtime_lock.py check', text)
+        self.assertIn('Verify-WindowsMsiCandidate.ps1', text)
 
 if __name__ == '__main__':
     unittest.main()

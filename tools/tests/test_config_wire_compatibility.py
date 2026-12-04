@@ -29,6 +29,7 @@ class ConfigWireCompatibilityTests(unittest.TestCase):
         fields = self.config.DESCRIPTOR.fields_by_name
         self.assertEqual(fields['zenz_conversion_correction_delay_msec'].number, 1050)
         self.assertEqual(fields['allow_zenz_emoji_changes'].number, 1051)
+        self.assertEqual(fields['ruby_window_placement_mode'].number, 1069)
 
     def test_legacy_absent_zero_and_nonzero_delay_keep_emoji_disabled(self):
         # Captures the old wire contract independently of the new serializer.
@@ -41,6 +42,15 @@ class ConfigWireCompatibilityTests(unittest.TestCase):
                 again = self.config.FromString(c.SerializeToString())
                 self.assertEqual(again.zenz_conversion_correction_delay_msec, delay)
                 self.assertFalse(again.allow_zenz_emoji_changes)
+
+    def test_v111_emoji_bytes_do_not_change_ruby_placement(self):
+        legacy = self.config.FromString(b'\xd8\x41\x01')
+        self.assertTrue(legacy.allow_zenz_emoji_changes)
+        self.assertFalse(legacy.HasField('ruby_window_placement_mode'))
+        legacy.ruby_window_placement_mode = 1
+        updated = self.config.FromString(legacy.SerializeToString())
+        self.assertTrue(updated.allow_zenz_emoji_changes)
+        self.assertEqual(updated.ruby_window_placement_mode, 1)
 
     def test_new_emoji_setting_does_not_overwrite_delay(self):
         for enabled in [False, True]:

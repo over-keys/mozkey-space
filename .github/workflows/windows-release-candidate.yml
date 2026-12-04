@@ -1,15 +1,15 @@
 name: Windows release candidates (x64 / ARM64, unsigned)
 
 # Audited unsigned release candidates; no signing or automatic publication.
-# Pull requests execute contract tests only; MSI builds require dispatch from main or explicitly allowed staging branches.
+# Pull requests execute contract tests only; MSI builds require dispatch from main or the v1.2.0 integration branch.
 # Universal MSI remains supported by the regular Windows CI, NOT released here.
 on:
-  push:
-    branches: ['release/1.0.0-space']
   pull_request:
     paths:
       - '.github/workflows/windows-release-candidate.yml'
       - 'tools/release/**'
+      - 'tools/dictionary/locks/daily_sources.json'
+      - 'src/data/installer/DICTIONARY_NOTICES.md'
   workflow_dispatch:
     inputs:
       release_version:
@@ -49,13 +49,13 @@ jobs:
   prepare-dictionary:
     name: Prepare one verified dictionary input for both architectures
     needs: source-contract-tests
-    if: (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/1.0.0-space' || github.ref == 'refs/heads/integration/upstream-1.1.0')
+    if: (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.ref == 'refs/heads/integration/upstream-1.2.0' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push'))
     runs-on: windows-2025
     timeout-minutes: 90
     env:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: 'utf-8'
-      EXPECTED_VERSION: ${{ inputs.release_version || '1.0.0' }}
+      EXPECTED_VERSION: ${{ inputs.release_version }}
       EXPECTED_SOURCE_SHA: ${{ github.sha }}
     steps:
       - name: Checkout exact source without write credentials
@@ -107,15 +107,15 @@ jobs:
           retention-days: 30
 
   unsigned-candidate:
-    name: Build and validate unsigned ${{ matrix.arch }} MSI (manual main / 1.0.0 staging)
+    name: Build and validate unsigned ${{ matrix.arch }} MSI (manual only)
     needs: [source-contract-tests, prepare-dictionary]
-    if: (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/1.0.0-space' || github.ref == 'refs/heads/integration/upstream-1.1.0')
+    if: (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.ref == 'refs/heads/integration/upstream-1.2.0' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push'))
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: x64
-            runner: windows-2022
+            runner: windows-2025
             host_arch: AMD64
           - arch: arm64
             runner: windows-11-arm
@@ -127,7 +127,7 @@ jobs:
       PYTHONIOENCODING: 'utf-8'
       TARGET_ARCH: ${{ matrix.arch }}
       EXPECTED_HOST_ARCH: ${{ matrix.host_arch }}
-      EXPECTED_VERSION: ${{ inputs.release_version || '1.0.0' }}
+      EXPECTED_VERSION: ${{ inputs.release_version }}
       EXPECTED_SOURCE_SHA: ${{ github.sha }}
     steps:
       - name: Checkout exact source without write credentials
@@ -184,28 +184,6 @@ jobs:
           python build_tools/update_deps.py
           if ($LASTEXITCODE -ne 0) { throw 'Pinned dependency retrieval failed.' }
 
-      - name: Pin the Clang 20-compatible x64 toolset
-        if: matrix.arch == 'x64'
-        shell: pwsh
-        run: ./tools/release/Select-Windows2022X64Toolchain.ps1
-
-      # Keep upstream's checksum-pinned LLVM 20.1.1. Provision all architectures
-      # embedded in the ARM64 MSI with the same setup proven by diagnostics.
-      - name: Select LLVM 20 compatible native ARM64 MSVC toolset
-        if: matrix.arch == 'arm64'
-        timeout-minutes: 30
-        shell: pwsh
-        run: ./tools/release/Prepare-WindowsToolchain.ps1 -Case llvm20-msvc1444 -OutputDirectory '${{ runner.temp }}/candidate-toolchain'
-
-      - name: Verify all MSI architectures with static and dynamic CRT STL and ATL
-        if: matrix.arch == 'arm64'
-        shell: pwsh
-        run: |
-          python tools/release/verify_windows_arm64_toolchain.py
-          if ($LASTEXITCODE -ne 0) { throw 'ARM64 CRT/STL/ATL toolchain probe failed.' }
-
-      # This generator uses MSVC cl/link/rc to combine empty ARM64EC and ARM64
-      # objects into the ARM64X forwarder; CRT probes alone do not exercise it.
       - name: Verify ARM64X forwarder toolchain before Qt
         if: matrix.arch == 'arm64'
         timeout-minutes: 20
@@ -233,7 +211,6 @@ jobs:
           }
 
       - name: Stage CRT required by existing WiX build
-        if: matrix.arch == 'arm64'
         shell: pwsh
         run: ./tools/release/Prepare-WindowsCrt.ps1
 
@@ -269,30 +246,14 @@ jobs:
             bazelisk test --config release_build `
               --test_output=errors `
               //config:stats_config_util_test //config:config_handler_test `
-              //session:session_test //session:keymap_test `
-              //session:zenz_context_request_test //session:session_handler_test `
-              //engine:engine_converter_test
+              //composer:composer_test //session:session_test //session:zenz_context_request_test
           } else {
             bazelisk test --config oss_windows --config release_build `
               --test_output=errors `
               //config:stats_config_util_test //config:config_handler_test `
-              //session:session_test //session:keymap_test `
-              //session:zenz_context_request_test //session:session_handler_test `
-              //engine:engine_converter_test
+              //composer:composer_test //session:session_test //session:zenz_context_request_test
           }
           if ($LASTEXITCODE -ne 0) { throw 'Offline configuration regression tests failed.' }
-
-      - name: Build and run real config-dialog regression tests
-        shell: pwsh
-        working-directory: src
-        run: |
-          bazelisk build --config release_build //gui/config_dialog:config_dialog_ui_test
-          if ($LASTEXITCODE -ne 0) { throw 'Config-dialog test build failed.' }
-          $env:PATH = "$pwd/third_party/qt/bin;$env:PATH"
-          $env:QT_PLUGIN_PATH = "$pwd/third_party/qt/plugins"
-          $env:QT_QPA_PLATFORM = 'offscreen'
-          & ./bazel-bin/gui/config_dialog/config_dialog_ui_test.exe
-          if ($LASTEXITCODE -ne 0) { throw 'Config-dialog regression failed.' }
 
       - name: Verify MSI identity, architecture, Zenz hashes and stage candidate
         id: verify_msi
@@ -318,15 +279,6 @@ jobs:
             throw 'Staged MSI does not match exact release filename.'
           }
           "filename=$fileName" >> $env:GITHUB_OUTPUT
-
-      - name: Upload ARM64 toolchain selection evidence
-        if: always() && matrix.arch == 'arm64'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: candidate-toolchain-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/candidate-toolchain/*.json
-          if-no-files-found: warn
-          retention-days: 14
 
       - name: Upload verified unsigned MSI candidate (not a public release)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

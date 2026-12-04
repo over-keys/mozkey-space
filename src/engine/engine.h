@@ -85,12 +85,19 @@ class Engine : public EngineInterface {
     return std::make_unique<engine::EngineConverter>(GetConverter());
   }
 
+  void ApplyConfig(const config::Config& previous,
+                   const config::Config& current) override;
+
   // Functions for Reload, Sync, Wait return true if successfully operated
   // or did nothing.
   bool Reload() override;
   bool Sync() override;
   bool Wait() override;
   bool ReloadAndWait() override;
+
+  bool LookupDictionaryCostEntries(
+      absl::string_view reading, uint32_t max_entries_per_source,
+      commands::DictionaryCostLookupResult* result) const;
 
   bool ClearUserHistory() override;
   bool ClearUserPrediction() override;

@@ -42,6 +42,9 @@ build:windows_env --repo_env=BAZEL_WIN32_WINNT=/D_WIN32_WINNT=0x0A00
 build:windows_env --action_env=BAZEL_VC
 # Keep Python/MSVC helper actions on the same toolset as the C++ toolchains.
 build:windows_env --action_env=BAZEL_VC_FULL_VERSION
+# Keep the optional SDK override visible to both rules_cc and TIP genrules.
+build:windows_env --repo_env=BAZEL_WINSDK_FULL_VERSION
+build:windows_env --action_env=BAZEL_WINSDK_FULL_VERSION
 
 ## Compiler options
 common:linux_env   --config=compiler_gcc_like

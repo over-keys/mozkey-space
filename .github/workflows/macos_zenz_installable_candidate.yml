@@ -1,7 +1,9 @@
 name: macOS release candidate (Universal PKG, not notarized)
 
-# Installable unsigned PKG for manual review: no CI installation or publication.
+# Installable unsigned PKG for review: no CI installation or publication.
 on:
+  push:
+    branches: ['integration/upstream-1.2.0']
   workflow_dispatch:
     inputs:
       release_version:
@@ -22,7 +24,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 150
     env:
-      EXPECTED_RELEASE_VERSION: ${{ inputs.release_version }}
+      EXPECTED_RELEASE_VERSION: ${{ inputs.release_version || '1.2.0' }}
     steps:
       - name: Checkout source without persisted credentials
         uses: actions/checkout@v6
@@ -34,8 +36,12 @@ jobs:
         shell: /bin/zsh {0}
         run: |
           set -euo pipefail
-          test "$GITHUB_EVENT_NAME" = workflow_dispatch
-          [[ "$GITHUB_REF" = refs/heads/main || "$GITHUB_REF" = refs/heads/integration/upstream-1.1.0 ]]
+          if [[ "$GITHUB_EVENT_NAME" = push ]]; then
+            test "$GITHUB_REF" = refs/heads/integration/upstream-1.2.0
+          else
+            test "$GITHUB_EVENT_NAME" = workflow_dispatch
+            [[ "$GITHUB_REF" = refs/heads/main || "$GITHUB_REF" = refs/heads/integration/upstream-1.2.0 ]]
+          fi
           test "$GITHUB_REPOSITORY" = over-keys/mozkey-space
           test "$(/usr/bin/uname -m)" = arm64
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -134,7 +140,7 @@ jobs:
             --output_user_root="$HOME/.cache/bazel_mozkey_zenz_installable_candidate" \
             test --config=oss_macos --config=release_build --test_output=errors \
             --test_env=QT_QPA_PLATFORM=offscreen \
-            //config:config_handler_test //session:session_test \
+            //config:config_handler_test //composer:composer_test //session:session_test \
             //session:zenz_context_request_test //session:keymap_test \
             //session:session_handler_test //engine:engine_converter_test \
             //gui/config_dialog:config_dialog_ui_test
@@ -268,7 +274,7 @@ jobs:
     runs-on: macos-15-intel
     timeout-minutes: 45
     env:
-      EXPECTED_RELEASE_VERSION: ${{ inputs.release_version }}
+      EXPECTED_RELEASE_VERSION: ${{ inputs.release_version || '1.2.0' }}
     steps:
       - name: Checkout identical source
         uses: actions/checkout@v6

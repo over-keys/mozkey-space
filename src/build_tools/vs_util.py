@@ -142,6 +142,8 @@ def get_vcvarsall(
 def get_vs_env_vars(
     arch: str,
     vcvarsall_path_hint: Union[str, None] = None,
+    *,
+    windows_sdk_version: Union[str, None] = None,
 ) -> dict[str, str]:
   """Returns environment variables for the specified Visual Studio C++ tool.
 
@@ -170,6 +172,7 @@ def get_vs_env_vars(
   Args:
     arch: The architecture to be used, e.g. 'amd64_x86'
     vcvarsall_path_hint: optional path to vcvarsall.bat
+    windows_sdk_version: optional full Windows SDK version, e.g. 10.0.26100.0.
 
   Returns:
     A dict of environment variable.
@@ -182,6 +185,11 @@ def get_vs_env_vars(
   if vcvarsall_path_hint is None and os.environ.get('BAZEL_VC'):
     vcvarsall_path_hint = str(pathlib.Path(os.environ['BAZEL_VC']).joinpath(
         'Auxiliary', 'Build', 'vcvarsall.bat'))
+  if windows_sdk_version and not re.fullmatch(
+      r'[0-9]+(?:\.[0-9]+){3}', windows_sdk_version
+  ):
+    raise ValueError('Expected a full numeric Windows SDK version.')
+  sdk_arg = f' {windows_sdk_version}' if windows_sdk_version else ''
   vcvarsall = get_vcvarsall(arch, vcvarsall_path_hint)
   vc_version = os.environ.get('BAZEL_VC_FULL_VERSION', '')
   if vc_version and not re.fullmatch(r'[0-9]+(?:\.[0-9]+){1,3}', vc_version):
@@ -193,13 +201,25 @@ def get_vs_env_vars(
       r'import os;'
       r'print(json.dumps(dict(os.environ), ensure_ascii=True))'
   )
-  cmd = f'("{vcvarsall}" {arch}{vc_version_arg}>nul)&&("{sys.executable}" -c "{pycmd}")'
+  cmd = (
+      f'("{vcvarsall}" {arch}{sdk_arg}{vc_version_arg}>nul)'
+      f'&&("{sys.executable}" -c "{pycmd}")'
+  )
   process = subprocess.Popen(cmd, stdout=subprocess.PIPE, shell=True)
   stdout, _ = process.communicate()
   exitcode = process.wait()
   if exitcode != 0:
     raise ChildProcessError(f'Failed to execute {vcvarsall}')
-  return json.loads(stdout.decode('ascii'))
+  env = json.loads(stdout.decode('ascii'))
+  if windows_sdk_version:
+    selected = next(
+        (v for k, v in env.items() if k.upper() == 'WINDOWSSDKVERSION'), ''
+    ).rstrip('\\/')
+    if selected != windows_sdk_version:
+      raise ChildProcessError(
+          f'Requested Windows SDK {windows_sdk_version}, got {selected!r}.'
+      )
+  return env
 
 
 def get_vc_dir(

@@ -38,7 +38,7 @@ jobs:
 
   config_tests:
     name: Offline config tests
-    runs-on: windows-2022
+    runs-on: windows-2025
     timeout-minutes: 60
 
     steps:
@@ -60,10 +60,6 @@ jobs:
         run: |
           python build_tools/update_deps.py
 
-      - name: Pin the Clang 20-compatible x64 toolset
-        shell: pwsh
-        run: ./tools/release/Select-Windows2022X64Toolchain.ps1
-
       - name: Run offline config tests
         shell: cmd
         working-directory: .\src
@@ -74,7 +70,7 @@ jobs:
 
   binary_check:
     name: Binary no-network check
-    runs-on: windows-2022
+    runs-on: windows-2025
     timeout-minutes: 120
     if: github.event_name == 'workflow_dispatch'
 
@@ -114,10 +110,6 @@ jobs:
         with:
           path: src/third_party_cache
           key: update_deps-${{ runner.os }}-${{ hashFiles('src/build_tools/update_deps.py') }}
-
-      - name: Pin the Clang 20-compatible x64 toolset
-        shell: pwsh
-        run: ./tools/release/Select-Windows2022X64Toolchain.ps1
 
       - name: Install dependencies
         shell: cmd
