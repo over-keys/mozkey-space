@@ -3,6 +3,8 @@ name: CI for Windows
 
 # Full platform builds are manual; release candidates have dedicated workflows.
 on:
+  push:
+    branches: ['audit/v1.2.0-exact-arm64-fixed']
   workflow_dispatch:
 
 permissions:
@@ -16,7 +18,7 @@ concurrency:
 jobs:
   stage_exact_arm64_candidate:
     name: Stage approved-source ARM64 candidate for installed probes
-    if: github.repository == 'over-keys/mozkey-space' && github.ref == 'refs/heads/audit/v1.2.0-exact-arm64'
+    if: github.repository == 'over-keys/mozkey-space' && github.ref == 'refs/heads/audit/v1.2.0-exact-arm64-fixed'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -25,9 +27,9 @@ jobs:
     outputs:
       msi_sha256: ${{ steps.verify.outputs.msi_sha256 }}
     env:
-      CANDIDATE_SHA: '0202783f7cb55d5d341df9f25f74b54418ca2a1c'
-      CANDIDATE_RUN: '47238619842'
-      CANDIDATE_MSI_SHA256: 'bd333ad7a1092d2e05e1e04a57e0691e5213945bac80880603d3a8918a5151bb'
+      CANDIDATE_SHA: 'd0f8174a72f612e707a2594b42b2ee8ca4bbf587'
+      CANDIDATE_RUN: '47384301608'
+      CANDIDATE_MSI_SHA256: '034211059250db4f02a37ca729c1873506b06081c0afa01925d640bb4690c002'
     steps:
       - name: Verify immutable candidate run and resolve exact artifact IDs
         id: artifacts
@@ -53,16 +55,16 @@ jobs:
           sha = os.environ["CANDIDATE_SHA"]
           run = api(f"runs/{run_id}")
           repo_id = 1352961662
-          require(run["id"] == run_id and run["workflow_id"] == 406736326
+          require(run["id"] == run_id and run["workflow_id"] == 421570675
                   and run["repository"]["id"] == run["head_repository"]["id"] == repo_id
-                  and run["head_sha"] == sha and run["event"] == "workflow_dispatch"
-                  and run["path"] == ".github/workflows/windows-release-candidate.yml"
+                  and run["head_sha"] == sha and run["event"] == "push"
+                  and run["path"] == ".github/workflows/windows-integration-build.yml"
                   and run["head_branch"] == "integration/upstream-1.2.0"
                   and run["run_attempt"] == 1 and run["status"] == "completed"
                   and run["conclusion"] == "success", "Wrong or unfinished candidate workflow run")
           pinned = {
-              "candidate": (15797571001, "sha256:22135e1869040171b591052cfb3d8f49d9ea099d8b39a2c58b4395ee23bb2e41"),
-              "evidence": (15798025892, "sha256:542dd9275d1a78f251d38e9de92aa9de288322e7cae1aef8c67adfdf2f50a501"),
+              "candidate": (15876427163, "sha256:90cfcfd0a087afc12fa7486215b4b40d2c2a8ff7af4150c2967f607c90c0df0d"),
+              "evidence": (15877007063, "sha256:d2f84749900bd474a2fb7aba54c3ff4402f4c915a328bb23d275748bd03479f2"),
           }
           for kind, (artifact_id, zip_digest) in pinned.items():
               name = f"mozkey-unsigned-arm64-{kind}-{run_id}-1"
@@ -160,7 +162,7 @@ jobs:
           compression-level: 0
 
   prepare_daily_dictionary:
-    if: github.ref != 'refs/heads/audit/v1.2.0-exact-arm64'
+    if: github.ref != 'refs/heads/audit/v1.2.0-exact-arm64-fixed'
     # https://github.com/actions/runner-images/blob/main/images/windows/Windows2025-Readme.md
     runs-on: windows-2025
     timeout-minutes: 60
@@ -884,12 +886,12 @@ jobs:
     needs: [build_arm64, stage_exact_arm64_candidate]
     if: >-
       ${{ !cancelled() &&
-      ((github.ref == 'refs/heads/audit/v1.2.0-exact-arm64' && needs.stage_exact_arm64_candidate.result == 'success') ||
-       (github.ref != 'refs/heads/audit/v1.2.0-exact-arm64' && needs.build_arm64.result == 'success')) }}
+      ((github.ref == 'refs/heads/audit/v1.2.0-exact-arm64-fixed' && needs.stage_exact_arm64_candidate.result == 'success') ||
+       (github.ref != 'refs/heads/audit/v1.2.0-exact-arm64-fixed' && needs.build_arm64.result == 'success')) }}
     env:
-      EXACT_CANDIDATE_AUDIT: ${{ github.ref == 'refs/heads/audit/v1.2.0-exact-arm64' }}
+      EXACT_CANDIDATE_AUDIT: ${{ github.ref == 'refs/heads/audit/v1.2.0-exact-arm64-fixed' }}
       EXPECTED_CANDIDATE_SHA256: ${{ needs.stage_exact_arm64_candidate.outputs.msi_sha256 }}
-      EXPECTED_SOURCE_SHA: ${{ github.ref == 'refs/heads/audit/v1.2.0-exact-arm64' && '0202783f7cb55d5d341df9f25f74b54418ca2a1c' || github.sha }}
+      EXPECTED_SOURCE_SHA: ${{ github.ref == 'refs/heads/audit/v1.2.0-exact-arm64-fixed' && 'd0f8174a72f612e707a2594b42b2ee8ca4bbf587' || github.sha }}
     runs-on: windows-11-arm
     timeout-minutes: 30
 
@@ -942,7 +944,7 @@ jobs:
                 $actual -ne $env:EXPECTED_CANDIDATE_SHA256) {
               throw "Staged release MSI does not match the verified candidate."
             }
-            Write-Host "candidate_source=$env:EXPECTED_SOURCE_SHA candidate_run=47238619842/1 msi_sha256=$actual"
+            Write-Host "candidate_source=$env:EXPECTED_SOURCE_SHA candidate_run=47384301608/1 msi_sha256=$actual"
           }
           $msiSha = (Get-FileHash $msi -Algorithm SHA256).Hash
 
@@ -1928,14 +1930,14 @@ jobs:
     needs: [build_arm64, stage_exact_arm64_candidate]
     if: >-
       ${{ !cancelled() &&
-      ((github.ref == 'refs/heads/audit/v1.2.0-exact-arm64' && needs.stage_exact_arm64_candidate.result == 'success') ||
-       (github.ref != 'refs/heads/audit/v1.2.0-exact-arm64' && needs.build_arm64.result == 'success')) }}
+      ((github.ref == 'refs/heads/audit/v1.2.0-exact-arm64-fixed' && needs.stage_exact_arm64_candidate.result == 'success') ||
+       (github.ref != 'refs/heads/audit/v1.2.0-exact-arm64-fixed' && needs.build_arm64.result == 'success')) }}
     env:
-      EXACT_CANDIDATE_AUDIT: ${{ github.ref == 'refs/heads/audit/v1.2.0-exact-arm64' }}
+      EXACT_CANDIDATE_AUDIT: ${{ github.ref == 'refs/heads/audit/v1.2.0-exact-arm64-fixed' }}
       EXPECTED_CANDIDATE_SHA256: ${{ needs.stage_exact_arm64_candidate.outputs.msi_sha256 }}
-      EXPECTED_SOURCE_SHA: ${{ github.ref == 'refs/heads/audit/v1.2.0-exact-arm64' && '0202783f7cb55d5d341df9f25f74b54418ca2a1c' || github.sha }}
+      EXPECTED_SOURCE_SHA: ${{ github.ref == 'refs/heads/audit/v1.2.0-exact-arm64-fixed' && 'd0f8174a72f612e707a2594b42b2ee8ca4bbf587' || github.sha }}
     runs-on: windows-11-arm
-    timeout-minutes: ${{ github.ref == 'refs/heads/audit/v1.2.0-exact-arm64' && 60 || 30 }}
+    timeout-minutes: ${{ github.ref == 'refs/heads/audit/v1.2.0-exact-arm64-fixed' && 60 || 30 }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -2157,7 +2159,7 @@ jobs:
                 $actual -ne $env:EXPECTED_CANDIDATE_SHA256) {
               throw "Staged release MSI does not match the verified candidate."
             }
-            Write-Host "candidate_source=$env:EXPECTED_SOURCE_SHA candidate_run=47238619842/1 msi_sha256=$actual"
+            Write-Host "candidate_source=$env:EXPECTED_SOURCE_SHA candidate_run=47384301608/1 msi_sha256=$actual"
           }
 
           if ($env:PROCESSOR_ARCHITECTURE -ne "ARM64") {
@@ -2404,14 +2406,14 @@ jobs:
     needs: [build_arm64, stage_exact_arm64_candidate]
     if: >-
       ${{ !cancelled() &&
-      ((github.ref == 'refs/heads/audit/v1.2.0-exact-arm64' && needs.stage_exact_arm64_candidate.result == 'success') ||
-       (github.ref != 'refs/heads/audit/v1.2.0-exact-arm64' && needs.build_arm64.result == 'success')) }}
+      ((github.ref == 'refs/heads/audit/v1.2.0-exact-arm64-fixed' && needs.stage_exact_arm64_candidate.result == 'success') ||
+       (github.ref != 'refs/heads/audit/v1.2.0-exact-arm64-fixed' && needs.build_arm64.result == 'success')) }}
     env:
-      EXACT_CANDIDATE_AUDIT: ${{ github.ref == 'refs/heads/audit/v1.2.0-exact-arm64' }}
+      EXACT_CANDIDATE_AUDIT: ${{ github.ref == 'refs/heads/audit/v1.2.0-exact-arm64-fixed' }}
       EXPECTED_CANDIDATE_SHA256: ${{ needs.stage_exact_arm64_candidate.outputs.msi_sha256 }}
-      EXPECTED_SOURCE_SHA: ${{ github.ref == 'refs/heads/audit/v1.2.0-exact-arm64' && '0202783f7cb55d5d341df9f25f74b54418ca2a1c' || github.sha }}
+      EXPECTED_SOURCE_SHA: ${{ github.ref == 'refs/heads/audit/v1.2.0-exact-arm64-fixed' && 'd0f8174a72f612e707a2594b42b2ee8ca4bbf587' || github.sha }}
     runs-on: windows-11-arm
-    timeout-minutes: ${{ github.ref == 'refs/heads/audit/v1.2.0-exact-arm64' && 60 || 30 }}
+    timeout-minutes: ${{ github.ref == 'refs/heads/audit/v1.2.0-exact-arm64-fixed' && 60 || 30 }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -2569,7 +2571,7 @@ jobs:
                 $actual -ne $env:EXPECTED_CANDIDATE_SHA256) {
               throw "Staged release MSI does not match the verified candidate."
             }
-            Write-Host "candidate_source=$env:EXPECTED_SOURCE_SHA candidate_run=47238619842/1 msi_sha256=$actual"
+            Write-Host "candidate_source=$env:EXPECTED_SOURCE_SHA candidate_run=47384301608/1 msi_sha256=$actual"
           }
           Write-Host "MSI = $msi"
           Get-FileHash -LiteralPath $msi -Algorithm SHA256
@@ -2686,7 +2688,7 @@ jobs:
           retention-days: 7
 
   cache_deps:
-    if: github.ref != 'refs/heads/audit/v1.2.0-exact-arm64'
+    if: github.ref != 'refs/heads/audit/v1.2.0-exact-arm64-fixed'
     # https://github.com/actions/runner-images/blob/main/images/windows/Windows2025-Readme.md
     runs-on: windows-2025
     timeout-minutes: 15
