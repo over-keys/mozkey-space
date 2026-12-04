@@ -775,6 +775,7 @@ TEST_F(SessionRegressionTest, PunctuationModeDoesNotScheduleLiveConversion) {
   config.set_use_live_conversion(true);
   config.set_use_zenz_live_correction(true);
   config.set_live_conversion_delay_msec(228);
+  config.set_zenz_conversion_correction_delay_msec(228);
   session_->SetConfig(config);
 
   commands::Command command;
@@ -789,6 +790,34 @@ TEST_F(SessionRegressionTest, PunctuationModeDoesNotScheduleLiveConversion) {
   EXPECT_FALSE(command.output().live_conversion());
   EXPECT_FALSE(command.output().live_conversion_pending());
   EXPECT_FALSE(command.output().has_callback());
+  EXPECT_FALSE(command.output().zenz_live_correction_pending());
+}
+
+TEST_F(SessionRegressionTest, PunctuationModePreservesSpaceZenzCorrection) {
+  InitSessionToPrecomposition(session_.get());
+  config::Config config = config::ConfigHandler::GetCopiedConfig();
+  config.set_use_auto_conversion(true);
+  config.set_auto_conversion_key(config::Config::AUTO_CONVERSION_KUTEN);
+  config.set_use_live_conversion(false);
+  config.set_use_zenz_live_correction(true);
+  config.set_zenz_conversion_correction_delay_msec(228);
+  config.set_zenz_live_correction_min_key_length(2);
+  config.set_session_keymap(config::Config::CUSTOM);
+  config.set_custom_keymap_table(
+      "status\tkey\tcommand\n"
+      "Composition\tSpace\tConvert\n");
+  session_->SetConfig(config);
+  session_->SetKeyMapManager(std::make_shared<keymap::KeyMapManager>(config));
+
+  commands::Command command;
+  InsertCharacterChars("aiueo", &command);
+  ASSERT_EQ(session_->context().state(), session::ImeContext::COMPOSITION);
+  ASSERT_TRUE(SendKey("Space", &command));
+  EXPECT_EQ(session_->context().state(), session::ImeContext::CONVERSION);
+  EXPECT_TRUE(command.output().zenz_live_correction_pending());
+  ASSERT_TRUE(command.output().callback().has_session_command());
+  EXPECT_EQ(command.output().callback().session_command().type(),
+            commands::SessionCommand::APPLY_ZENZ_LIVE_CORRECTION);
 }
 
 TEST_F(SessionRegressionTest, PunctuationModeInvalidatesPendingLiveConversion) {

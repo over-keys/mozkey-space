@@ -9513,8 +9513,8 @@ bool Session::InsertCharacter(commands::Command* command) {
 
   SetSessionState(ImeContext::COMPOSITION, context_.get());
   if (CanStartAutoConversion(key)) {
-    CancelPendingLiveConversion();
-    return Convert(command);
+    // Punctuation starts ordinary conversion, not the Space+Zenz path.
+    return ConvertInternal(command, /*allow_zenz_correction=*/false);
   }
 
   composition_holds_passive_suggestion_ = false;
@@ -10908,6 +10908,11 @@ bool Session::DeleteSelectedCandidate(commands::Command* command) {
 }
 
 bool Session::Convert(commands::Command* command) {
+  return ConvertInternal(command, /*allow_zenz_correction=*/true);
+}
+
+bool Session::ConvertInternal(commands::Command* command,
+                              const bool allow_zenz_correction) {
   CancelPendingLiveConversion();
   command->mutable_output()->set_consumed(true);
   const std::string composition = context_->composer().GetQueryForConversion();
@@ -10975,7 +10980,7 @@ bool Session::Convert(commands::Command* command) {
     context_->mutable_converter()->SetCandidateListVisible(true);
   }
   Output(command);
-  if (!context_->GetConfig().use_live_conversion() &&
+  if (allow_zenz_correction && !context_->GetConfig().use_live_conversion() &&
       context_->GetConfig().use_zenz_live_correction() &&
       context_->composer().GetInputFieldType() != commands::Context::PASSWORD) {
     return StartZenzCorrectionFromConversion(

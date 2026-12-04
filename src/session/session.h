@@ -974,6 +974,9 @@ class Session {
   // if session status is DIRECT, set the status to PRECOMPOSITION.
   void EnsureIMEIsOn();
 
+  bool ConvertInternal(mozc::commands::Command* command,
+                       bool allow_zenz_correction);
+
   // return true if |key_event| is a triggering key_event of
   // AutoIMEConversion.
   bool CanStartAutoConversion(const mozc::commands::KeyEvent& key_event) const;
