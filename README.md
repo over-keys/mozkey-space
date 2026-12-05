@@ -2,7 +2,7 @@
   <img src="src/data/images/icon.svg" width="112" height="112" alt="Mozkey icon">
 </p>
 
-<h1 align="center">mozkey-space 1.2.0 (検証版)</h1>
+<h1 align="center">mozkey-space 1.2.0</h1>
 
 <p align="center">
   <strong>Mozc をベースに、通常変換・遅延付きライブ変換・ローカル Zenz 補正を組み合わせ、<br>縦書き対応・外観カスタマイズ・柔軟な入力操作と学習制御を備えた日本語入力ソフトウェアです。</strong>
@@ -17,7 +17,7 @@
 
 <br>
 
-**mozkey-space 1.2.0 (検証版)** は [本家 Mozkey v1.2.0](https://github.com/koyasi777/mozkey/tree/v1.2.0) を基準に、ライブ変換 OFF 時の通常 Space 変換に Zenz 補正を追加したフォークです。旧 mozkey-space 5.30 の独自ローカル自動学習は含めず、本家の補正・フィードバック・Mozc 学習を使用します。アプリとインストーラーの識別子は本家と共通のため、同じ OS アカウントでの併用ではなく置き換えになります。
+**mozkey-space 1.2.0** は [本家 Mozkey v1.2.0](https://github.com/koyasi777/mozkey/tree/v1.2.0) を基準に、ライブ変換 OFF 時の通常 Space 変換に Zenz 補正を追加したフォークです。旧 mozkey-space 5.30 の独自ローカル自動学習は含めず、本家の補正・フィードバック・Mozc 学習を使用します。アプリとインストーラーの識別子は本家と共通のため、同じ OS アカウントでの併用ではなく置き換えになります。
 
 新規設定と「初期設定に戻す」では、ライブ変換・リアルタイム変換・句読点による自動変換／直接確定を OFF、Zenz 補正を ON、Space 変換の Zenz 補正遅延を 0 ms にします。既存の明示的に保存された設定値は更新時にも保持します。ただし、ライブ変換と句読点による自動変換が両方 ON の設定は、本家 v1.2.0 と同様に句読点による自動変換を優先します。ライブ入力用の独立した遅延は 700 ms のままで、ライブ変換 OFF 中には使用しません。
 
