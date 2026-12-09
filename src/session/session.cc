@@ -32,6 +32,7 @@
 #include "session/session.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -3469,11 +3470,17 @@ bool Session::SendKeyConversionState(commands::Command* command) {
       return Backspace(command);
     }
 
-    // In deferred-presentation mode, Enter must commit only the preedit the
-    // user actually saw.  The internal Mozc conversion is speculative until it
-    // has either been revealed explicitly or selected as the Zenz fallback.
+    // Only a plain Enter after an explicit Space conversion accepts the
+    // eventual conversion result. Live typing and keymap macros still accept
+    // the currently visible preedit.
     if (key_command == keymap::ConversionState::COMMIT &&
         HasDeferredZenzLivePresentation()) {
+      if (command_sequence.size() == 1 && input_key.has_special_key() &&
+          input_key.special_key() == commands::KeyEvent::ENTER &&
+          input_key.modifier_keys_size() == 0 && pending_zenz_live_.pending &&
+          pending_zenz_live_.from_plain_space) {
+        return CommitPendingSpaceZenz(command);
+      }
       if (!CommitDeferredZenzLivePresentationForSubmit(command)) {
         return false;
       }
@@ -8020,6 +8027,34 @@ bool Session::ApplyZenzLiveCorrection(commands::Command* command) {
       command, /*refresh_output_on_submit=*/true);
 }
 
+bool Session::CommitPendingSpaceZenz(commands::Command* command) {
+  // Keep commit in this key transaction so neither the following key nor a
+  // client focus change can overtake it. Only the worker performs inference.
+  // An explicit Enter can start a request still in the configurable debounce.
+  if (!pending_zenz_live_.submitted) {
+    AdvancePendingZenzLiveCorrection(command,
+                                     /*refresh_output_on_submit=*/false);
+  }
+  std::optional<ZenzLiveResponse> response;
+  if (zenz_live_corrector_ != nullptr) {
+    response = zenz_live_corrector_->WaitForResultUntil(
+        pending_zenz_live_.generation, pending_zenz_live_.presentation_deadline);
+  }
+  command->mutable_output()->Clear();
+  if (response.has_value()) {
+    ApplyZenzLiveCorrectionResult(*response, command);
+    command->mutable_output()->Clear();
+    if (CommitZenzLiveCorrectionResult(command)) {
+      return true;
+    }
+  }
+  // Clear presentation/callback state, not the converter: its existing
+  // candidates are the normal Mozc fallback, with ordinary learning and Undo.
+  ClearLiveConversionState();
+  return CommitInternal(command,
+                        context_->GetRequest().zero_query_suggestion());
+}
+
 bool Session::AdvancePendingZenzLiveCorrection(
     commands::Command* command,
     const bool refresh_output_on_submit) {
@@ -8033,6 +8068,9 @@ bool Session::AdvancePendingZenzLiveCorrection(
 
   if (!pending_zenz_live_.submitted) {
     pending_zenz_live_.issued_at = now;
+    pending_zenz_live_.presentation_deadline =
+        std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(deferred_presentation_timeout_msec);
     pending_zenz_live_.submitted = true;
     pending_zenz_live_.poll_count = 0;
 
@@ -10983,8 +11021,13 @@ bool Session::ConvertInternal(commands::Command* command,
   if (allow_zenz_correction && !context_->GetConfig().use_live_conversion() &&
       context_->GetConfig().use_zenz_live_correction() &&
       context_->composer().GetInputFieldType() != commands::Context::PASSWORD) {
-    return StartZenzCorrectionFromConversion(
+    const bool from_plain_space = IsPureSpaceKey(command->input().key());
+    const bool result = StartZenzCorrectionFromConversion(
         command, /*from_composition=*/false, /*forced=*/false);
+    if (pending_zenz_live_.pending) {
+      pending_zenz_live_.from_plain_space = from_plain_space;
+    }
+    return result;
   }
   return true;
 }

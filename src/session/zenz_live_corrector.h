@@ -2,6 +2,7 @@
 #define MOZC_SESSION_ZENZ_LIVE_CORRECTOR_H_
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -146,6 +147,11 @@ class ZenzLiveCorrector {
   // Returns the latest result only if its generation matches.
   std::optional<ZenzLiveResponse> TakeResult(uint32_t generation);
 
+  // Waits for the current request without holding the worker mutex. A reply
+  // published after the original deadline cannot win, even on a late wakeup.
+  std::optional<ZenzLiveResponse> WaitForResultUntil(
+      uint32_t generation, std::chrono::steady_clock::time_point deadline);
+
  private:
   void WorkerLoop();
 
@@ -159,6 +165,7 @@ class ZenzLiveCorrector {
 
   std::optional<ZenzLiveRequest> latest_request_;
   std::optional<ZenzLiveResponse> latest_result_;
+  std::chrono::steady_clock::time_point latest_result_published_at_;
   // Incremented on every Submit()/CancelPending(). Protects against stale
   // in-flight completion even when generation values happen to be reused.
   uint64_t request_epoch_ = 0;

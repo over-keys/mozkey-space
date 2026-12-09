@@ -32,6 +32,7 @@
 #ifndef MOZC_SESSION_SESSION_H_
 #define MOZC_SESSION_SESSION_H_
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -516,8 +517,10 @@ class Session {
     std::vector<ProtectedConversionSpan> protected_spans;
     std::vector<ZenzBaselineSegment> baseline_segments;
     absl::Time issued_at;
+    std::chrono::steady_clock::time_point presentation_deadline;
     bool pending = false;
     bool submitted = false;
+    bool from_plain_space = false;
     // Snapshot manual invocation policy for asynchronous responses.
     bool forced = false;
     bool bypass_automatic_feedback = false;
@@ -831,6 +834,7 @@ class Session {
   void AttachZenzLiveCorrectionPollCallback(
       mozc::commands::Command* command) const;
   bool ApplyZenzLiveCorrection(mozc::commands::Command* command);
+  bool CommitPendingSpaceZenz(mozc::commands::Command* command);
   bool AdvancePendingZenzLiveCorrection(
       mozc::commands::Command* command,
       bool refresh_output_on_submit);

@@ -1,5 +1,6 @@
 #include "session/zenz_live_corrector.h"
 
+#include <chrono>
 #include <utility>
 
 #include "absl/log/log.h"
@@ -64,7 +65,7 @@ void ZenzLiveCorrector::Submit(ZenzLiveRequest request) {
     latest_request_ = std::move(request);
     latest_result_.reset();
   }
-  cv_.notify_one();
+  cv_.notify_all();
 }
 
 void ZenzLiveCorrector::CancelPending() {
@@ -75,6 +76,7 @@ void ZenzLiveCorrector::CancelPending() {
   }
   latest_request_.reset();
   latest_result_.reset();
+  cv_.notify_all();
 }
 
 std::optional<ZenzLiveResponse> ZenzLiveCorrector::TakeResult(
@@ -90,6 +92,27 @@ std::optional<ZenzLiveResponse> ZenzLiveCorrector::TakeResult(
 
   std::optional<ZenzLiveResponse> result = std::move(latest_result_);
   latest_result_.reset();
+  return result;
+}
+
+std::optional<ZenzLiveResponse> ZenzLiveCorrector::WaitForResultUntil(
+    uint32_t generation, std::chrono::steady_clock::time_point deadline) {
+  std::unique_lock<std::mutex> lock(mu_);
+  const uint64_t epoch = request_epoch_;
+  cv_.wait_until(lock, deadline, [&] {
+    return stop_ || request_epoch_ != epoch || latest_result_.has_value();
+  });
+
+  if (stop_ || request_epoch_ != epoch || !latest_result_.has_value() ||
+      latest_result_->generation != generation) {
+    return std::nullopt;
+  }
+
+  std::optional<ZenzLiveResponse> result = std::move(latest_result_);
+  latest_result_.reset();
+  if (latest_result_published_at_ > deadline) {
+    return std::nullopt;
+  }
   return result;
 }
 
@@ -140,9 +163,11 @@ void ZenzLiveCorrector::WorkerLoop() {
       // even when an in-flight Convert() eventually returns. Generation alone
       // is insufficient here because a client may reuse it in a later submit.
       if (!stop_ && request_epoch == request_epoch_) {
+        latest_result_published_at_ = std::chrono::steady_clock::now();
         latest_result_ = std::move(response);
       }
     }
+    cv_.notify_all();
   }
 }
 

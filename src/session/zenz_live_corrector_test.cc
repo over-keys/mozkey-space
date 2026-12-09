@@ -87,6 +87,37 @@ std::optional<ZenzLiveResponse> WaitForResult(ZenzLiveCorrector* corrector,
   return std::nullopt;
 }
 
+TEST(ZenzLiveCorrectorTest, WaitForResultUntilReturnsOnTimeResultOnlyOnce) {
+  auto client = std::make_unique<BlockingZenzClient>();
+  BlockingZenzClient* fake = client.get();
+  ZenzLiveCorrector corrector(std::move(client));
+  corrector.Submit(SyntheticRequest(1));
+  ASSERT_TRUE(fake->WaitForEntries(1));
+  fake->ReleaseFirst();
+
+  auto result = corrector.WaitForResultUntil(
+      1, std::chrono::steady_clock::now() + std::chrono::seconds(2));
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(result->generation, 1);
+  EXPECT_FALSE(corrector.TakeResult(1).has_value());
+}
+
+TEST(ZenzLiveCorrectorTest, WaitForResultUntilDoesNotAcceptLatePublication) {
+  auto client = std::make_unique<BlockingZenzClient>();
+  BlockingZenzClient* fake = client.get();
+  ZenzLiveCorrector corrector(std::move(client));
+  corrector.Submit(SyntheticRequest(1));
+  ASSERT_TRUE(fake->WaitForEntries(1));
+
+  const auto expired = std::chrono::steady_clock::now();
+  EXPECT_FALSE(corrector.WaitForResultUntil(1, expired).has_value());
+  fake->ReleaseFirst();
+  // Waiting with a later deadline proves the worker can publish a
+  // response; the already-expired deadline above never blocks for it.
+  EXPECT_TRUE(corrector.WaitForResultUntil(
+      1, expired + std::chrono::seconds(2)).has_value());
+}
+
 TEST(ZenzLiveCorrectorTest, CancelledInFlightResultIsNotRepublished) {
   auto client = std::make_unique<BlockingZenzClient>();
   BlockingZenzClient* fake = client.get();
