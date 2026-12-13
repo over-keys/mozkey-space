@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-zenz35-experiment-${{ github.ref }}
+  group: windows-zenz35-experiment-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: true
 
 jobs:

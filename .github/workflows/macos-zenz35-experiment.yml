@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: zenz35-exp-macos-${{ github.ref }}
+  group: zenz35-exp-macos-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: true
 
 jobs:

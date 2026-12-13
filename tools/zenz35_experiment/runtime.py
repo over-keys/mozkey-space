@@ -53,6 +53,19 @@ def patch_entry(source: Path) -> None:
     )
 
 
+def patch_windows_arm64_fp16(source: Path) -> None:
+    """ClangCL uses Clang's NEON intrinsics despite defining _MSC_VER."""
+    path = source / "ggml/src/ggml-impl.h"
+    text = path.read_text(encoding="utf-8")
+    old = "#if defined(_MSC_VER) || (defined(__CUDACC__) && __CUDACC_VER_MAJOR__ <= 11)"
+    new = ("#if (defined(_MSC_VER) && !defined(__clang__))"
+           " || (defined(__CUDACC__) && __CUDACC_VER_MAJOR__ <= 11)")
+    anchor = f"{old}\n        typedef uint16_t ggml_fp16_internal_t;"
+    if text.count(anchor) != 1:
+        raise ValueError("Pinned NEON FP16 typedef guard not found exactly once")
+    path.write_text(text.replace(anchor, anchor.replace(old, new)), encoding="utf-8")
+
+
 def build(output: Path, model: Path | None, jobs: int, arm64_clangcl: bool = False) -> None:
     if arm64_clangcl and os.name != "nt":
         raise ValueError("The Windows ARM64 ClangCL profile requires Windows")
@@ -80,6 +93,8 @@ def build(output: Path, model: Path | None, jobs: int, arm64_clangcl: bool = Fal
         if actual.strip() != COMMIT:
             raise ValueError("Unexpected llama.cpp commit")
         patch_entry(source)
+        if arm64_clangcl:
+            patch_windows_arm64_fp16(source)
         generator_args = (
             ["-G", "Visual Studio 18 2026", "-A", "ARM64", "-T", "ClangCL",
              "-DGGML_CPU_ARM_ARCH=armv8-a"]
@@ -113,6 +128,7 @@ def build(output: Path, model: Path | None, jobs: int, arm64_clangcl: bool = Fal
             "model_url": MODEL_URL, "model_sha256": MODEL_SHA,
             "model_license": "CC-BY-SA-4.0", "cpu_only": True,
             "windows_arm64_clangcl": arm64_clangcl,
+            "windows_arm64_neon_typedef_fix": arm64_clangcl,
         }, indent=2) + "\n", encoding="utf-8")
         smoke(stage)
         stage.rename(output)
