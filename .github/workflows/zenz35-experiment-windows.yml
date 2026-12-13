@@ -1,0 +1,325 @@
+name: Windows Zenz 3.5 experiment (unsigned MSI)
+
+# No publication, install, secrets or releases in this workflow.
+on:
+  push:
+    branches: ['experiment/zenz-v3.5']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-zenz35-experiment-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  source-contract-tests:
+    if: github.repository == 'over-keys/mozkey-space' && github.ref == 'refs/heads/experiment/zenz-v3.5'
+    name: Source contract regression tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout source without write credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: false
+      - name: Run release contract tests
+        run: python3 -B -m unittest discover -s tools/release/tests -v
+
+  prepare-dictionary:
+    if: github.repository == 'over-keys/mozkey-space' && github.ref == 'refs/heads/experiment/zenz-v3.5'
+    name: Prepare one verified dictionary input for both architectures
+    needs: source-contract-tests
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: 'utf-8'
+      EXPECTED_VERSION: '1.2.1'
+      EXPECTED_SOURCE_SHA: ${{ github.sha }}
+    steps:
+      - name: Checkout exact source without write credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: false
+          ref: ${{ github.sha }}
+
+      - name: Validate source before generating dictionaries
+        shell: pwsh
+        run: |
+          python tools/release/verify_source_contract.py `
+            --version $env:EXPECTED_VERSION `
+            --expected-sha $env:EXPECTED_SOURCE_SHA
+          if ($LASTEXITCODE -ne 0) { throw 'Source contract verification failed.' }
+
+      - name: Generate daily dictionary once on x64 Windows
+        shell: pwsh
+        run: |
+          ./tools/dictionary/prepare_daily_dictionary.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Dictionary preparation failed.' }
+
+      - name: Record generated dictionary bytes and source modifications
+        shell: pwsh
+        run: |
+          python tools/release/capture_dictionary_provenance.py `
+            --repo . `
+            --output "$env:RUNNER_TEMP/dictionary-provenance.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Dictionary evidence capture failed.' }
+
+      # No cache, only source-derived products from the SAME workflow run.
+      - name: Upload dictionary build inputs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mozkey-zenz35-dictionary-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            src/data/dictionary_koyasi/generated/**
+            dist/dictionary/**
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload dictionary provenance separately
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mozkey-zenz35-dictionary-provenance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dictionary-provenance.json
+          if-no-files-found: error
+          retention-days: 30
+
+  unsigned-candidate:
+    if: github.repository == 'over-keys/mozkey-space' && github.ref == 'refs/heads/experiment/zenz-v3.5'
+    name: Build and validate experimental ${{ matrix.arch }} MSI
+    needs: [source-contract-tests, prepare-dictionary]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+            host_arch: AMD64
+          - arch: arm64
+            runner: windows-11-arm
+            host_arch: ARM64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    env:
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: 'utf-8'
+      TARGET_ARCH: ${{ matrix.arch }}
+      EXPECTED_HOST_ARCH: ${{ matrix.host_arch }}
+      EXPECTED_VERSION: '1.2.1'
+      EXPECTED_SOURCE_SHA: ${{ github.sha }}
+    steps:
+      - name: Checkout exact source without write credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: false
+          ref: ${{ github.sha }}
+
+      - name: Validate runner, Git SHA, version, and installer source contract
+        shell: pwsh
+        run: |
+          if ($env:PROCESSOR_ARCHITECTURE -cne $env:EXPECTED_HOST_ARCH) {
+            throw "Unexpected runner architecture: $env:PROCESSOR_ARCHITECTURE; expected $env:EXPECTED_HOST_ARCH"
+          }
+          python tools/release/verify_source_contract.py `
+            --version $env:EXPECTED_VERSION `
+            --expected-sha $env:EXPECTED_SOURCE_SHA `
+            --output "$env:RUNNER_TEMP/source-contract.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Source contract verification failed.' }
+
+      - name: Verify pinned Windows Zenz runtimes and model
+        shell: pwsh
+        run: |
+          python tools/zenz_runtime/runtime_lock.py check
+          if ($LASTEXITCODE -ne 0) { throw 'Zenz runtime lock verification failed.' }
+
+      - name: Build and stage source-pinned Zenz 3.5 in the experimental input directory
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REPOSITORY -cne 'over-keys/mozkey-space' -or
+              $env:GITHUB_REF -cne 'refs/heads/experiment/zenz-v3.5') {
+            throw 'This staging step is for the explicit fork experiment branch only.'
+          }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsComponent = if ($env:TARGET_ARCH -eq 'arm64') {
+            'Microsoft.VisualStudio.Component.VC.Tools.ARM64'
+          } else {
+            'Microsoft.VisualStudio.Component.VC.Tools.x86.x64'
+          }
+          $install = @(& $vswhere -latest -products '*' -requires $vsComponent -property installationPath)
+          if ($LASTEXITCODE -ne 0 -or $install.Count -ne 1) { throw 'MSVC installation not found' }
+          $devcmd = Join-Path $install[0] 'Common7\Tools\VsDevCmd.bat'
+          if (-not (Test-Path -LiteralPath $devcmd -PathType Leaf)) { throw 'VsDevCmd.bat not found' }
+          $cmdline = 'call "' + $devcmd + '" -no_logo -arch=' + $env:TARGET_ARCH +
+            ' -host_arch=' + $env:TARGET_ARCH + ' && set'
+          $newEnv = @(& "$env:WINDIR\System32\cmd.exe" /d /c $cmdline)
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot initialize native MSVC environment' }
+          foreach ($entry in $newEnv) {
+            if ($entry -match '^([A-Za-z_][A-Za-z0-9_()]*?)=(.*)$') {
+              [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+            }
+          }
+          if ($env:VSCMD_ARG_TGT_ARCH -ine $env:TARGET_ARCH) { throw 'Wrong MSVC target architecture' }
+          $vsCmake = Join-Path $install[0] 'Common7\IDE\CommonExtensions\Microsoft\CMake'
+          $env:PATH = (Join-Path $vsCmake 'CMake\bin') + ';' + (Join-Path $vsCmake 'Ninja') + ';' + $env:PATH
+          $nativeDir = Join-Path $env:RUNNER_TEMP 'zenz35-windows'
+          python tools/zenz35_experiment/runtime.py build $nativeDir --jobs 4
+          if ($LASTEXITCODE -ne 0) { throw 'Zenz 3.5 runtime build or completion smoke failed' }
+          $target = 'src/win32/installer/zenz_runtime/experiment'
+          if (Test-Path -LiteralPath $target) { throw 'Refusing to overwrite staged experiment inputs' }
+          New-Item -ItemType Directory -Path "$target/models","$target/licenses" -Force | Out-Null
+          Copy-Item -LiteralPath "$nativeDir/llama-server.exe" -Destination $target
+          Copy-Item -LiteralPath "$nativeDir/models/zenz-v3.5-xsmall-Q8_0.gguf" -Destination "$target/models"
+          Copy-Item -LiteralPath "$nativeDir/llama.cpp-LICENSE" -Destination "$target/licenses/llama.cpp-MIT.txt"
+          Copy-Item -LiteralPath 'tools/zenz35_experiment/WINDOWS-NOTICES.md' -Destination "$target/licenses/THIRD_PARTY_NOTICES.md"
+
+      - name: Download exact dictionary inputs from this workflow run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mozkey-zenz35-dictionary-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .
+
+      - name: Download provenance of the same dictionary inputs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mozkey-zenz35-dictionary-provenance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dictionary-evidence
+
+      - name: Reject missing or changed dictionary input files
+        shell: pwsh
+        run: |
+          python tools/release/capture_dictionary_provenance.py `
+            --repo . `
+            --verify-against "$env:RUNNER_TEMP/dictionary-evidence/dictionary-provenance.json" `
+            --output "$env:RUNNER_TEMP/dictionary-input-verification.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Dictionary input integrity verification failed.' }
+
+      # No actions/cache. update_deps verifies pinned archive checksums.
+      - name: Download and verify pinned build dependencies
+        shell: pwsh
+        working-directory: src
+        run: |
+          python build_tools/update_deps.py
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned dependency retrieval failed.' }
+
+      - name: Verify ARM64X forwarder toolchain before Qt
+        if: matrix.arch == 'arm64'
+        timeout-minutes: 20
+        shell: pwsh
+        working-directory: src
+        run: |
+          bazelisk build //win32/tip:mozc_tip64x --config release_build --verbose_failures
+          if ($LASTEXITCODE -ne 0) { throw 'ARM64X forwarder toolchain verification failed.' }
+
+      - name: Build Qt for release target architecture
+        shell: pwsh
+        working-directory: src
+        run: |
+          $qtArgs = @('build_tools/build_qt.py', '--release', '--confirm_license')
+          if ($env:TARGET_ARCH -eq 'arm64') { $qtArgs += '--target_arch=arm64' }
+          python @qtArgs
+          if ($LASTEXITCODE -ne 0) { throw 'Qt release build failed.' }
+
+      - name: Free temporary Qt source space
+        shell: pwsh
+        run: |
+          $qtSrc = 'src/third_party/qt_src'
+          if (Test-Path -LiteralPath $qtSrc -PathType Container) {
+            Remove-Item -LiteralPath $qtSrc -Recurse -Force -ErrorAction Stop
+          }
+
+      - name: Stage CRT required by existing WiX build
+        shell: pwsh
+        run: ./tools/release/Prepare-WindowsCrt.ps1
+
+      - name: Build unsigned native Windows Zenz 3.5 MSI
+        shell: pwsh
+        working-directory: src
+        env:
+          ANDROID_NDK_HOME: ''
+        run: |
+          if ($env:TARGET_ARCH -eq 'arm64') {
+            # Mirror the known-good native ARM64 command in windows.yaml.
+            bazelisk build package --config release_build --define=mozkey_zenz_experiment=v35 --verbose_failures
+          } else {
+            bazelisk build --config oss_windows --config release_build --define=mozkey_zenz_experiment=v35 package --verbose_failures
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Windows $env:TARGET_ARCH MSI build failed." }
+
+      - name: Validate release security source and compiled imports
+        shell: pwsh
+        run: |
+          python tools/check_no_network_symbols.py
+          if ($LASTEXITCODE -ne 0) { throw 'Prohibited source network symbols found.' }
+          python tools/check_no_network_imports.py --root src/bazel-bin
+          if ($LASTEXITCODE -ne 0) { throw 'Prohibited binary imports found.' }
+          python tools/check_no_network_strings.py --root src/bazel-bin
+          if ($LASTEXITCODE -ne 0) { throw 'Prohibited binary strings found.' }
+
+      - name: Run offline configuration regression tests
+        shell: pwsh
+        working-directory: src
+        run: |
+          if ($env:TARGET_ARCH -eq 'arm64') {
+            bazelisk test --config release_build `
+              --test_output=errors `
+              //config:stats_config_util_test //config:config_handler_test `
+              //composer:composer_test //session:session_test //session:zenz_context_request_test
+          } else {
+            bazelisk test --config oss_windows --config release_build `
+              --test_output=errors `
+              //config:stats_config_util_test //config:config_handler_test `
+              //composer:composer_test //session:session_test //session:zenz_context_request_test
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'Offline configuration regression tests failed.' }
+
+      - name: Verify MSI identity, architecture, Zenz hashes and stage candidate
+        id: verify_msi
+        shell: pwsh
+        run: |
+          ./tools/release/Verify-WindowsMsiCandidate.ps1 `
+            -Repo $env:GITHUB_WORKSPACE `
+            -SourceMsi "$env:GITHUB_WORKSPACE/src/bazel-bin/win32/installer/Mozc64.msi" `
+            -Architecture $env:TARGET_ARCH `
+            -ReleaseVersion $env:EXPECTED_VERSION `
+            -SourceSha $env:EXPECTED_SOURCE_SHA `
+            -OutputDirectory "$env:RUNNER_TEMP/release-unsigned" `
+            -EvidenceDirectory "$env:RUNNER_TEMP/release-evidence" `
+            -Zenz35Runtime "$env:RUNNER_TEMP/zenz35-windows"
+          if ($LASTEXITCODE -ne 0) { throw 'MSI release candidate verification failed.' }
+          $manifestPath = Join-Path $env:RUNNER_TEMP 'release-evidence/candidate-manifest.json'
+          $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding utf8 | ConvertFrom-Json
+          $fileName = [string]$manifest.release_filename
+          if ([string]::IsNullOrWhiteSpace($fileName) -or $fileName -cne [IO.Path]::GetFileName($fileName)) {
+            throw 'Invalid release filename in MSI evidence.'
+          }
+          $staged = @(Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'release-unsigned') -File -Filter '*.msi')
+          if ($staged.Count -ne 1 -or $staged[0].Name -cne $fileName) {
+            throw 'Staged MSI does not match exact release filename.'
+          }
+          "filename=$fileName" >> $env:GITHUB_OUTPUT
+
+      - name: Upload verified unsigned MSI candidate (not a public release)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mozkey-zenz35-windows-${{ matrix.arch }}-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-unsigned/${{ steps.verify_msi.outputs.filename }}
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      - name: Upload architecture-specific verification evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mozkey-zenz35-windows-${{ matrix.arch }}-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/source-contract.json
+            ${{ runner.temp }}/release-evidence/candidate-manifest.json
+            ${{ runner.temp }}/zenz35-windows/SOURCE.json
+            ${{ runner.temp }}/dictionary-input-verification.json
+          if-no-files-found: error
+          retention-days: 30

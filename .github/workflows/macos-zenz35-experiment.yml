@@ -1,0 +1,215 @@
+name: macOS Zenz 3.5 experiment (Universal PKG)
+
+on:
+  push:
+    branches: ['experiment/zenz-v3.5']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zenz35-exp-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  thin:
+    if: github.repository == 'over-keys/mozkey-space' && github.ref == 'refs/heads/experiment/zenz-v3.5'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Build and test pinned CPU-only worker on native runner
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          MACOSX_DEPLOYMENT_TARGET: '12.0'
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$ARCH"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          command -v cmake
+          command -v ninja
+          python3 tools/zenz35_experiment/runtime.py build "$RUNNER_TEMP/zenz35-thin"
+          /usr/bin/lipo -verify_arch "$ARCH" "$RUNNER_TEMP/zenz35-thin/llama-server"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: zenz35-mac-thin-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/zenz35-thin/llama-server
+            ${{ runner.temp }}/zenz35-thin/llama.cpp-LICENSE
+            ${{ runner.temp }}/zenz35-thin/SOURCE.json
+          if-no-files-found: error
+          retention-days: 2
+
+  package:
+    name: Build Universal test PKG and verify on Apple Silicon
+    needs: thin
+    runs-on: macos-15
+    timeout-minutes: 150
+    outputs:
+      pkg_sha: ${{ steps.identity.outputs.pkg_sha }}
+      preinstall_sha: ${{ steps.identity.outputs.preinstall_sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v6
+        with:
+          name: zenz35-mac-thin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/zenz35-arm64
+      - uses: actions/download-artifact@v6
+        with:
+          name: zenz35-mac-thin-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/zenz35-x86_64
+      - name: Stage checked Universal worker and pinned experiment model
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          model="$RUNNER_TEMP/zenz35-Q8_0.gguf"
+          url=$(PYTHONPATH=tools/zenz35_experiment python3 -B -c 'from runtime import MODEL_URL; print(MODEL_URL)')
+          curl --fail --silent --show-error --location --retry 3 --max-time 120 --output "$model" "$url"
+          python3 tools/zenz35_experiment/macos_package.py stage \
+            "$RUNNER_TEMP/zenz35-arm64" "$RUNNER_TEMP/zenz35-x86_64" "$model" "$GITHUB_SHA"
+      - name: Verify installer preflight fixtures
+        run: python3 src/mac/preflight_mozkey_release_test.py
+      - name: Prepare daily dictionary
+        shell: pwsh
+        env:
+          PYTHONUTF8: '1'
+          PYTHONIOENCODING: utf-8
+        run: ./tools/dictionary/prepare_daily_dictionary.ps1
+      - uses: actions/cache@v5
+        with:
+          path: src/third_party_cache
+          key: zenz-formal-update-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/build_tools/update_deps.py') }}
+      - name: Install dependencies and build Universal Qt
+        working-directory: ./src
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 build_tools/update_deps.py
+          python3 build_tools/build_qt.py --release --confirm_license --macos_cpus=x86_64,arm64
+      - name: Run native conversion regression tests
+        working-directory: ./src
+        shell: bash
+        run: |
+          set -euo pipefail
+          bazelisk test --config=oss_macos --config=release_build --test_output=errors \
+            --define=mozkey_zenz_experiment=v35 \
+            //composer:composer_test //session:session_test //session:zenz_context_request_test
+      - name: Build opt-in package and native probe
+        working-directory: ./src
+        shell: bash
+        run: |
+          set -euo pipefail
+          bazelisk build --config=oss_macos --config=release_build --macos_cpus=x86_64,arm64 \
+            --define=macos_zenz_runtime=1 --define=mozkey_zenz_experiment=v35 \
+            --define=MOZKEY_INSTALLABLE=1 //mac:package --verbose_failures
+          # Bazel changes the convenience symlink when rebuilding the native probe.
+          out="$GITHUB_WORKSPACE/zenz35-mac-candidate"
+          mkdir -p "$out"
+          install -m 0644 bazel-bin/mac/Mozc.pkg "$out/mozkey-space_1.2.1_Zenz-3.5-experimental_macOS-universal.pkg"
+          install -m 0644 bazel-bin/mac/preflight.sh "$RUNNER_TEMP/zenz35-preflight.sh"
+          install -m 0644 mac/installer/zenz_runtime/BUILD-CONTRACT.txt "$out/BUILD-CONTRACT.txt"
+          bazelisk build --config=oss_macos --config=release_build \
+            //zenz_scorer:zenz_runtime_package_probe --verbose_failures
+      - name: Verify extracted package and sealed hashes
+        id: identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/zenz35-mac-candidate"
+          pkg="$out/mozkey-space_1.2.1_Zenz-3.5-experimental_macOS-universal.pkg"
+          pkg_sha=$(shasum -a 256 "$pkg" | awk '{print $1}')
+          preinstall_sha=$(shasum -a 256 "$RUNNER_TEMP/zenz35-preflight.sh" | awk '{print $1}')
+          grep -F "_mozkey_target='101.2.1'" "$RUNNER_TEMP/zenz35-preflight.sh"
+          python3 tools/zenz35_experiment/macos_package.py verify \
+            "$pkg" src/bazel-bin/zenz_scorer/zenz_runtime_package_probe \
+            "$GITHUB_SHA" "$pkg_sha" "$preinstall_sha" "$out/arm64-offline-audit.json"
+          printf '%s  %s\n' "$pkg_sha" "$(basename "$pkg")" > "$out/SHA256SUMS.txt"
+          printf 'pkg_sha=%s\npreinstall_sha=%s\n' "$pkg_sha" "$preinstall_sha" >> "$GITHUB_OUTPUT"
+      - name: Upload candidate for the native Intel gate
+        uses: actions/upload-artifact@v6
+        with:
+          name: zenz35-mac-universal-unverified-on-intel-${{ github.run_id }}-${{ github.run_attempt }}
+          path: zenz35-mac-candidate/
+          if-no-files-found: error
+          retention-days: 2
+
+  verify_intel:
+    name: Verify same Universal package on native Intel
+    needs: package
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v6
+        with:
+          name: zenz35-mac-universal-unverified-on-intel-${{ github.run_id }}-${{ github.run_attempt }}
+          path: zenz35-mac-candidate
+      - uses: actions/cache@v5
+        with:
+          path: src/third_party_cache
+          key: zenz-formal-update-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/build_tools/update_deps.py') }}
+      - name: Build native verifier
+        working-directory: ./src
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 build_tools/update_deps.py
+          bazelisk build --config=oss_macos --config=release_build \
+            //zenz_scorer:zenz_runtime_package_probe --verbose_failures
+      - name: Verify identical package and sampled offline operation (no install)
+        shell: bash
+        env:
+          EXPECTED_PKG_SHA: ${{ needs.package.outputs.pkg_sha }}
+          EXPECTED_PREFLIGHT_SHA: ${{ needs.package.outputs.preinstall_sha }}
+        run: |
+          set -euo pipefail
+          out="$GITHUB_WORKSPACE/zenz35-mac-candidate"
+          python3 tools/zenz35_experiment/macos_package.py verify \
+            "$out/mozkey-space_1.2.1_Zenz-3.5-experimental_macOS-universal.pkg" \
+            src/bazel-bin/zenz_scorer/zenz_runtime_package_probe \
+            "$GITHUB_SHA" "$EXPECTED_PKG_SHA" "$EXPECTED_PREFLIGHT_SHA" \
+            "$out/x86_64-offline-audit.json"
+          cat > "$out/INSTALLATION-NOTES.txt" <<'DOC'
+          Experimental build for manual verification only. The package is not
+          Developer ID signed or notarized. Installing replaces the supported
+          existing Mozkey installation, even if its version is also 1.2.1.
+          It does not coexist. Keep the original 1.2.1 PKG for rollback.
+          GitHub CI tested the extracted scorer on Apple Silicon and Intel;
+          it did not install the package or test typing on a real Mac.
+          DOC
+      - name: Upload dual-native verified test installer (not a release)
+        uses: actions/upload-artifact@v6
+        with:
+          name: mozkey-space-zenz35-experiment-macOS-universal-${{ github.run_id }}-${{ github.run_attempt }}
+          path: zenz35-mac-candidate/
+          if-no-files-found: error
+          retention-days: 14

@@ -244,6 +244,16 @@ def run_wix4(args) -> None:
   zenz_scorer = pathlib.Path(args.zenz_scorer).resolve()
   zenz_llama_server = pathlib.Path(args.zenz_llama_server).resolve()
   zenz_model = pathlib.Path(args.zenz_model).resolve()
+  experiment_notice_arg = getattr(args, 'zenz_experiment_notice', None)
+  experiment_mit_arg = getattr(args, 'zenz_experiment_mit', None)
+  zenz35_experiment = bool(experiment_notice_arg or experiment_mit_arg)
+  if zenz35_experiment and (
+      not experiment_notice_arg
+      or not experiment_mit_arg
+      or zenz_model.name != 'zenz-v3.5-xsmall-Q8_0.gguf'
+      or args.branding != 'Mozc'
+  ):
+    raise ValueError('Experimental Zenz 3.5 installer inputs are incomplete')
 
   wix_path = pathlib.Path(args.wix_path).resolve()
 
@@ -300,6 +310,14 @@ def run_wix4(args) -> None:
       '-out', args.output,
       '-src', args.wxs_path,
   ]
+  if zenz35_experiment:
+    experiment_notice = pathlib.Path(experiment_notice_arg).resolve()
+    experiment_mit = pathlib.Path(experiment_mit_arg).resolve()
+    commands += [
+        '-define', 'ZenzExperiment=Yes',
+        '-define', f'ZenzExperimentNotice={experiment_notice}',
+        '-define', f'ZenzExperimentMit={experiment_mit}',
+    ]
   if args.mozc_tip64arm and args.mozc_tip64x:
     mozc_tip64arm = pathlib.Path(args.mozc_tip64arm).resolve()
     mozc_tip64x = pathlib.Path(args.mozc_tip64x).resolve()
@@ -329,6 +347,8 @@ def main():
   parser.add_argument('--zenz_scorer', type=str)
   parser.add_argument('--zenz_llama_server', type=str)
   parser.add_argument('--zenz_model', type=str)
+  parser.add_argument('--zenz_experiment_notice', type=str)
+  parser.add_argument('--zenz_experiment_mit', type=str)
   parser.add_argument('--icon_path', type=str)
   parser.add_argument('--credit_file', type=str)
   parser.add_argument('--qt_core_dll', type=str)

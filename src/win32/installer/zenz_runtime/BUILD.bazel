@@ -18,3 +18,15 @@ filegroup(
         "@platforms//cpu:x86_64": ["x64/llama-server.exe"],
     }),
 )
+
+# Staged only by the experimental installer workflow, never committed.
+exports_files([
+    "experiment/models/zenz-v3.5-xsmall-Q8_0.gguf",
+    "experiment/licenses/THIRD_PARTY_NOTICES.md",
+    "experiment/licenses/llama.cpp-MIT.txt",
+])
+
+filegroup(
+    name = "experiment-llama-server",
+    srcs = ["experiment/llama-server.exe"],
+)

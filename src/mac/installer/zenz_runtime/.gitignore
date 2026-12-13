@@ -3,3 +3,5 @@
 /llama-server
 /models/zenz-v3.2-small-Q5_K_M.gguf
 /BUILD-CONTRACT.txt
+/models/zenz-v3.5-xsmall-Q8_0.gguf
+/licenses/zenz35-llama.cpp-MIT.txt

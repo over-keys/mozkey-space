@@ -1,6 +1,6 @@
 # Zenz v3.5 comparison branch
 
-This is an opt-in test build, not a release or an installer. The default keeps
+This is an opt-in experiment, not a public release. The default keeps
 the original v3.2 scorer and the Windows/macOS release locks unchanged.
 The experimental scorer changes only the model filename and llama-server
 startup options. Space/Enter deadlines, Mozc fallback, numeric slash, and
@@ -36,7 +36,20 @@ The Windows scorer and server have the `.exe` extension. The scorer expects
 On Linux use a private 0700 `XDG_RUNTIME_DIR` for an isolated socket. On
 macOS/Windows the unmodified scorer endpoint can conflict with an installed
 IME scorer: only run it in an isolated account or test VM, not alongside
-your active scorer. This branch does not provide a side-by-side IME installer.
+your active scorer. The installers below are not side-by-side packages.
+
+## Win/Mac test installers
+
+The experiment branch has separate Windows x64/ARM64 and macOS Universal
+Actions jobs. Use only artifacts from successful jobs on this exact branch,
+not intermediate build inputs. The MSI requires a clean Windows test
+environment: it uses the same product/service identity as the stable IME.
+The macOS PKG uses the same installation path and replaces an installed
+Mozkey; use a disposable test Mac/VM or have the stable 1.2.1 PKG ready
+before trying it. The MSI is unsigned and the PKG is not notarized.
+
+These are supervised test artifacts, with no push to main, release entry
+or change to normal release build inputs.
 
 ## Adoption checks
 

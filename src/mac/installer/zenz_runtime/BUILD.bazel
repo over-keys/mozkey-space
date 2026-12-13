@@ -12,6 +12,16 @@ config_setting(
     },
 )
 
+# Matches only the branch workflow's explicit experimental scorer build.
+config_setting(
+    name = "macos_with_zenz35_experiment",
+    constraint_values = ["@platforms//os:macos"],
+    define_values = {
+        "macos_zenz_runtime": "1",
+        "mozkey_zenz_experiment": "v35",
+    },
+)
+
 exports_files(
     ["llama-server"],
     visibility = ["//mac/installer/zenz_runtime/checked:__pkg__"],
@@ -34,6 +44,7 @@ filegroup(
 filegroup(
     name = "model",
     srcs = select({
+        ":macos_with_zenz35_experiment": ["models/zenz-v3.5-xsmall-Q8_0.gguf"],
         ":macos_with_runtime": ["models/zenz-v3.2-small-Q5_K_M.gguf"],
         "//conditions:default": [],
     }),
@@ -108,24 +119,36 @@ genrule(
 
 filegroup(
     name = "apache_license",
-    srcs = ["licenses/Apache-2.0.txt"],
+    srcs = select({
+        ":macos_with_zenz35_experiment": [],
+        "//conditions:default": ["licenses/Apache-2.0.txt"],
+    }),
     visibility = ["//mac:__pkg__"],
 )
 
 filegroup(
     name = "llama_cpp_license",
-    srcs = ["licenses/llama.cpp-MIT.txt"],
+    srcs = select({
+        ":macos_with_zenz35_experiment": ["licenses/zenz35-llama.cpp-MIT.txt"],
+        "//conditions:default": ["licenses/llama.cpp-MIT.txt"],
+    }),
     visibility = ["//mac:__pkg__"],
 )
 
 filegroup(
     name = "third_party_notices",
-    srcs = ["licenses/THIRD_PARTY_NOTICES.md"],
+    srcs = select({
+        ":macos_with_zenz35_experiment": [],
+        "//conditions:default": ["licenses/THIRD_PARTY_NOTICES.md"],
+    }),
     visibility = ["//mac:__pkg__"],
 )
 
 filegroup(
     name = "zenz_model_notice",
-    srcs = ["licenses/zenz-v3.2-small-gguf.txt"],
+    srcs = select({
+        ":macos_with_zenz35_experiment": ["licenses/zenz-v3.5-xsmall-gguf.txt"],
+        "//conditions:default": ["licenses/zenz-v3.2-small-gguf.txt"],
+    }),
     visibility = ["//mac:__pkg__"],
 )

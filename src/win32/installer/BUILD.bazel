@@ -70,6 +70,18 @@ _WXS_FILE = ":installer_oss_64bit.wxs" if BRANDING == "Mozc" else ":installer_64
 
 _MSI_FILE = "Mozc64.msi" if BRANDING == "Mozc" else "GoogleJapaneseInput64.msi"
 
+config_setting(
+    name = "zenz35_experiment",
+    define_values = {"mozkey_zenz_experiment": "v35"},
+)
+
+_STABLE_ZENZ_MODEL = "//win32/installer/zenz_runtime:models/zenz-v3.2-small-Q5_K_M.gguf"
+_STABLE_ZENZ_SERVER = "//win32/installer/zenz_runtime:llama-server.exe"
+_ZENZ35_MODEL = "//win32/installer/zenz_runtime:experiment/models/zenz-v3.5-xsmall-Q8_0.gguf"
+_ZENZ35_SERVER = "//win32/installer/zenz_runtime:experiment-llama-server"
+_ZENZ35_NOTICE = "//win32/installer/zenz_runtime:experiment/licenses/THIRD_PARTY_NOTICES.md"
+_ZENZ35_MIT = "//win32/installer/zenz_runtime:experiment/licenses/llama.cpp-MIT.txt"
+
 selects.config_setting_group(
     name = "build_arm64_binaries",
     match_any = [
@@ -90,8 +102,6 @@ genrule(
         "//win32/tip:mozc_tip64",
         "//win32/custom_action",
         "//zenz_scorer:mozc_zenz_scorer",
-        "//win32/installer/zenz_runtime:llama-server.exe",
-        "//win32/installer/zenz_runtime:models/zenz-v3.2-small-Q5_K_M.gguf",
         _WXS_FILE,
         "//base:mozc_version_txt",
         "//data/images/win:product_icon.ico",
@@ -101,6 +111,9 @@ genrule(
         "@qt_win//:bin/Qt6Core.dll",
         "@wix//:wix.exe",
     ] + select({
+        ":zenz35_experiment": [_ZENZ35_MODEL, _ZENZ35_SERVER, _ZENZ35_NOTICE, _ZENZ35_MIT],
+        "//conditions:default": [_STABLE_ZENZ_MODEL, _STABLE_ZENZ_SERVER],
+    }) + select({
         ":build_arm64_binaries": [
             "//win32/tip:mozc_tip64arm",
             "//win32/tip:mozc_tip64x",
@@ -124,13 +137,20 @@ genrule(
         "--credit_file=$(location //data/installer:credits_en.html)",
         "--qt_core_dll=$(location @qt_win//:bin/Qt6Core.dll)",
         "--zenz_scorer=$(location //zenz_scorer:mozc_zenz_scorer)",
-        "--zenz_llama_server=$(location //win32/installer/zenz_runtime:llama-server.exe)",
-        "--zenz_model=$(location //win32/installer/zenz_runtime:models/zenz-v3.2-small-Q5_K_M.gguf)",
         "--wxs_path=$(location " + _WXS_FILE + ")",
         "--wix_path=$(location @wix//:wix.exe)",
         "--branding=" + BRANDING,
         "--vs_install_dir=\"%BAZEL_VC%\"",
     ]) + select({
+        ":zenz35_experiment":
+            " --zenz_llama_server=$(location " + _ZENZ35_SERVER + ")" +
+            " --zenz_model=$(location " + _ZENZ35_MODEL + ")" +
+            " --zenz_experiment_notice=$(location " + _ZENZ35_NOTICE + ")" +
+            " --zenz_experiment_mit=$(location " + _ZENZ35_MIT + ")",
+        "//conditions:default":
+            " --zenz_llama_server=$(location " + _STABLE_ZENZ_SERVER + ")" +
+            " --zenz_model=$(location " + _STABLE_ZENZ_MODEL + ")",
+    }) + select({
         ":build_arm64_binaries": " " + " ".join([
             "--mozc_tip64arm=$(location //win32/tip:mozc_tip64arm)",
             "--mozc_tip64x=$(location //win32/tip:mozc_tip64x)",

@@ -1,0 +1,17 @@
+Zenz v3.5 xsmall GGUF (Q8_0), by Miwa-Keita
+https://huggingface.co/Miwa-Keita/zenz-v3.5-xsmall-gguf
+
+Source file: ggml-model-Q8_0.gguf
+Pinned source revision: 3f1dd14ab8e172e9be09ed02b9772678b9b5705a
+https://huggingface.co/Miwa-Keita/zenz-v3.5-xsmall-gguf/blob/3f1dd14ab8e172e9be09ed02b9772678b9b5705a/ggml-model-Q8_0.gguf
+SHA-256: 47267b1158ef284d6b1229afd96c66ac6e1c520c41f73219792c49c9381df64b
+License: Creative Commons Attribution-ShareAlike 4.0 International
+https://creativecommons.org/licenses/by-sa/4.0/
+
+Model bytes are unchanged. Only the filename and installation location differ.
+The pinned llama.cpp source and packaged runtime are recorded in BUILD-CONTRACT.txt.
+
+EXPERIMENTAL: This package uses the same macOS installation path and receipt as
+the regular Mozkey build. It is not a side-by-side installation and will replace
+a compatible installed release, including the same version. Keep the official
+installer to revert; newer receipt versions remain protected by preflight.

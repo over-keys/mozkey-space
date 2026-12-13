@@ -48,6 +48,10 @@
   <?define MozcUniversalInstaller="" ?>
 <?endif?>
 
+<?ifndef ZenzExperiment ?>
+  <?define ZenzExperiment="" ?>
+<?endif?>
+
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
 
   <!--
@@ -106,6 +110,10 @@
 
     <!-- Check if the user have the administrative privileges. -->
     <Launch Condition="Privileged" Message="Mozkey をインストールするには管理者権限が必要です。" />
+    <?if $(var.ZenzExperiment) = "Yes" ?>
+      <!-- Uses the same IME/service IDs and install path: never replace an existing install. -->
+      <Launch Condition="(NOT UPGRADING AND NOT NEWERVERSIONDETECTED) OR (REMOVE=&quot;ALL&quot;)" Message="Zenz 3.5 experiment: use a clean test machine or VM without Mozkey installed." />
+    <?endif?>
     <Media Id="1" Cabinet="Mozc.cab" EmbedCab="yes" CompressionLevel="high" />
 
     <?if $(var.MozcTIP64ArmPath) == "" and $(var.MozcTIP64XPath) == "" and $(var.MozcUniversalInstaller) == "" ?>
@@ -178,9 +186,13 @@
       <ComponentRef Id="ZenzLlamaServer" />
       <ComponentRef Id="ZenzModel" />
       <ComponentRef Id="ZenzThirdPartyNotices" />
-      <ComponentRef Id="ZenzApacheLicense" />
+      <?if $(var.ZenzExperiment) != "Yes" ?>
+        <ComponentRef Id="ZenzApacheLicense" />
+      <?endif?>
       <ComponentRef Id="ZenzLlamaCppMitLicense" />
-      <ComponentRef Id="ZenzModelNotice" />
+      <?if $(var.ZenzExperiment) != "Yes" ?>
+        <ComponentRef Id="ZenzModelNotice" />
+      <?endif?>
     </Feature>
 
     <Binary Id="mozc_installer_helper.dll" SourceFile="$(var.CustomActions64Path)" />
@@ -321,23 +333,39 @@
 
         <Directory Id="ZenzModelsDir" Name="models">
           <Component Id="ZenzModel">
-            <File Id="zenz_v3_2_small_Q5_K_M_gguf" Name="zenz-v3.2-small-Q5_K_M.gguf" DiskId="1" Source="$(var.ZenzModelPath)" Vital="yes" KeyPath="yes" />
+            <?if $(var.ZenzExperiment) = "Yes" ?>
+              <File Id="zenz_v3_5_xsmall_Q8_0_gguf" Name="zenz-v3.5-xsmall-Q8_0.gguf" DiskId="1" Source="$(var.ZenzModelPath)" Vital="yes" KeyPath="yes" />
+            <?else?>
+              <File Id="zenz_v3_2_small_Q5_K_M_gguf" Name="zenz-v3.2-small-Q5_K_M.gguf" DiskId="1" Source="$(var.ZenzModelPath)" Vital="yes" KeyPath="yes" />
+            <?endif?>
           </Component>
         </Directory>
 
         <Directory Id="ZenzLicensesDir" Name="licenses">
           <Component Id="ZenzThirdPartyNotices">
-            <File Id="zenz_third_party_notices_md" Name="THIRD_PARTY_NOTICES.md" DiskId="1" Checksum="yes" Source="$(sys.SOURCEFILEDIR)zenz_runtime\licenses\THIRD_PARTY_NOTICES.md" Vital="yes" KeyPath="yes" />
+            <?if $(var.ZenzExperiment) = "Yes" ?>
+              <File Id="zenz_third_party_notices_md" Name="THIRD_PARTY_NOTICES.md" DiskId="1" Checksum="yes" Source="$(var.ZenzExperimentNotice)" Vital="yes" KeyPath="yes" />
+            <?else?>
+              <File Id="zenz_third_party_notices_md" Name="THIRD_PARTY_NOTICES.md" DiskId="1" Checksum="yes" Source="$(sys.SOURCEFILEDIR)zenz_runtime\licenses\THIRD_PARTY_NOTICES.md" Vital="yes" KeyPath="yes" />
+            <?endif?>
           </Component>
-          <Component Id="ZenzApacheLicense">
-            <File Id="zenz_apache_2_0_txt" Name="Apache-2.0.txt" DiskId="1" Checksum="yes" Source="$(sys.SOURCEFILEDIR)zenz_runtime\licenses\Apache-2.0.txt" Vital="yes" KeyPath="yes" />
-          </Component>
+          <?if $(var.ZenzExperiment) != "Yes" ?>
+            <Component Id="ZenzApacheLicense">
+              <File Id="zenz_apache_2_0_txt" Name="Apache-2.0.txt" DiskId="1" Checksum="yes" Source="$(sys.SOURCEFILEDIR)zenz_runtime\licenses\Apache-2.0.txt" Vital="yes" KeyPath="yes" />
+            </Component>
+          <?endif?>
           <Component Id="ZenzLlamaCppMitLicense">
-            <File Id="zenz_llama_cpp_mit_txt" Name="llama.cpp-MIT.txt" DiskId="1" Checksum="yes" Source="$(sys.SOURCEFILEDIR)zenz_runtime\licenses\llama.cpp-MIT.txt" Vital="yes" KeyPath="yes" />
+            <?if $(var.ZenzExperiment) = "Yes" ?>
+              <File Id="zenz_llama_cpp_mit_txt" Name="llama.cpp-MIT.txt" DiskId="1" Checksum="yes" Source="$(var.ZenzExperimentMit)" Vital="yes" KeyPath="yes" />
+            <?else?>
+              <File Id="zenz_llama_cpp_mit_txt" Name="llama.cpp-MIT.txt" DiskId="1" Checksum="yes" Source="$(sys.SOURCEFILEDIR)zenz_runtime\licenses\llama.cpp-MIT.txt" Vital="yes" KeyPath="yes" />
+            <?endif?>
           </Component>
-          <Component Id="ZenzModelNotice">
-            <File Id="zenz_model_notice_txt" Name="zenz-v3.2-small-gguf.txt" DiskId="1" Checksum="yes" Source="$(sys.SOURCEFILEDIR)zenz_runtime\licenses\zenz-v3.2-small-gguf.txt" Vital="yes" KeyPath="yes" />
-          </Component>
+          <?if $(var.ZenzExperiment) != "Yes" ?>
+            <Component Id="ZenzModelNotice">
+              <File Id="zenz_model_notice_txt" Name="zenz-v3.2-small-gguf.txt" DiskId="1" Checksum="yes" Source="$(sys.SOURCEFILEDIR)zenz_runtime\licenses\zenz-v3.2-small-gguf.txt" Vital="yes" KeyPath="yes" />
+            </Component>
+          <?endif?>
         </Directory>
 
         <?if $(var.VSConfigurationName) = "Release" ?>

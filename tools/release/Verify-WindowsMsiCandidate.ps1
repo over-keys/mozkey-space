@@ -10,7 +10,8 @@ param(
   [Parameter(Mandatory=$true)][string]$ReleaseVersion,
   [Parameter(Mandatory=$true)][string]$SourceSha,
   [Parameter(Mandatory=$true)][string]$OutputDirectory,
-  [Parameter(Mandatory=$true)][string]$EvidenceDirectory
+  [Parameter(Mandatory=$true)][string]$EvidenceDirectory,
+  [string]$Zenz35Runtime
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -44,7 +45,19 @@ function Get-MsiMetadata([string]$FilePath) {
       [void][Runtime.InteropServices.Marshal]::ReleaseComObject($record)
     }
     $null = $view.Close(); [void][Runtime.InteropServices.Marshal]::ReleaseComObject($view); $view = $null
-    return [pscustomobject]@{ Properties=$properties; Files=@($files.ToArray()) }
+    $conditions = @()
+    if ($Zenz35Runtime) {
+      $view = $db.OpenView('SELECT `Condition` FROM `LaunchCondition`')
+      $null = $view.Execute()
+      while ($true) {
+        $record = $view.Fetch()
+        if ($null -eq $record) { break }
+        $conditions += [string]$record.StringData(1)
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($record)
+      }
+      $null = $view.Close(); [void][Runtime.InteropServices.Marshal]::ReleaseComObject($view); $view = $null
+    }
+    return [pscustomobject]@{ Properties=$properties; Files=@($files.ToArray()); LaunchConditions=$conditions }
   } finally {
     if ($null -ne $view) { try { $null = $view.Close() } catch {}; [void][Runtime.InteropServices.Marshal]::ReleaseComObject($view) }
     if ($null -ne $db) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($db) }
@@ -99,6 +112,24 @@ $archSpecs = @{
 }
 $archContract = $archSpecs[$Architecture]
 Assert-Condition ($null -ne $archContract) "Unsupported architecture: $Architecture"
+$modelName = 'zenz-v3.2-small-Q5_K_M.gguf'
+$modelExpectedSha = $lock.model.sha256
+$llamaExpectedSha = $archContract.locked.sha256
+if ($Zenz35Runtime) {
+  Assert-Condition ($env:GITHUB_REPOSITORY -ceq 'over-keys/mozkey-space' -and
+    $env:GITHUB_REF -ceq 'refs/heads/experiment/zenz-v3.5') 'Experimental MSI verification is branch-only'
+  $Zenz35Runtime = (Resolve-Path -LiteralPath $Zenz35Runtime).ProviderPath
+  $manifest = Get-Content -LiteralPath (Join-Path $Zenz35Runtime 'SOURCE.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+  $modelName = 'zenz-v3.5-xsmall-Q8_0.gguf'
+  $modelExpectedSha = '47267b1158ef284d6b1229afd96c66ac6e1c520c41f73219792c49c9381df64b'
+  Assert-Condition ($manifest.llama_cpp_commit -ceq '1d50055985c521dde0d784f042b8fbc5fcd6958e' -and
+    $manifest.model_sha256 -ceq $modelExpectedSha -and $manifest.model_license -ceq 'CC-BY-SA-4.0' -and
+    $manifest.cpu_only -eq $true) 'Experiment source identity mismatch'
+  $llamaExpectedSha = [string]$manifest.llama_server_sha256
+  Assert-Condition ([bool]($llamaExpectedSha -match '^[a-f0-9]{64}$')) 'Invalid experiment executable hash'
+  $null = Assert-Sha (Join-Path $Zenz35Runtime 'llama-server.exe') $llamaExpectedSha
+  $null = Assert-Sha (Join-Path $Zenz35Runtime "models/$modelName") $modelExpectedSha
+}
 $metadataResults = @(Get-MsiMetadata $SourceMsi)
 Assert-Condition ($metadataResults.Count -eq 1) "Expected exactly one MSI metadata result; got $($metadataResults.Count)"
 $metadata = $metadataResults[0]
@@ -117,7 +148,15 @@ Assert-Condition ($props.UpgradeCode.Trim('{}') -ieq 'DD94B570-B5E2-4100-9D42-61
 Assert-Condition ([bool]($props.ProductCode -match '^\{?[A-Fa-f0-9]{8}-(?:[A-Fa-f0-9]{4}-){3}[A-Fa-f0-9]{12}\}?$')) 'Invalid ProductCode'
 Assert-Condition ($props.ProductCode -ine $props.UpgradeCode) 'ProductCode equals UpgradeCode'
 
-$mustContain = @('mozc_server.exe','mozc_tool.exe','mozc_renderer.exe','mozc_tip64.dll','mozc_zenz_scorer.exe','llama-server.exe','zenz-v3.2-small-Q5_K_M.gguf','credits_en.html','DICTIONARY_NOTICES.md','SudachiDict-LEGAL.txt','THIRD_PARTY_NOTICES.md','Apache-2.0.txt','llama.cpp-MIT.txt','zenz-v3.2-small-gguf.txt')
+$mustContain = @('mozc_server.exe','mozc_tool.exe','mozc_renderer.exe','mozc_tip64.dll','mozc_zenz_scorer.exe','llama-server.exe',$modelName,'credits_en.html','DICTIONARY_NOTICES.md','SudachiDict-LEGAL.txt','THIRD_PARTY_NOTICES.md','llama.cpp-MIT.txt')
+if ($Zenz35Runtime) {
+  Assert-Condition ($metadata.LaunchConditions -contains '(NOT UPGRADING AND NOT NEWERVERSIONDETECTED) OR (REMOVE="ALL")') 'Clean-install-only launch guard missing'
+  foreach ($baselineName in @('zenz-v3.2-small-Q5_K_M.gguf','zenz-v3.2-small-gguf.txt')) {
+    Assert-Condition ($metadata.Files -notcontains $baselineName) "Baseline file packaged in experiment: $baselineName"
+  }
+} else {
+  $mustContain += @('Apache-2.0.txt','zenz-v3.2-small-gguf.txt')
+}
 foreach ($name in $mustContain) {
   $n = @($metadata.Files | Where-Object { $_ -ieq $name }).Count
   Assert-Condition ($n -eq 1) "MSI File table expected one $name; found $n"
@@ -137,7 +176,7 @@ try {
   $process = Start-Process -FilePath "$env:WINDIR\System32\msiexec.exe" -ArgumentList $arguments -Wait -PassThru
   Assert-Condition ($process.ExitCode -eq 0) "Administrative MSI extraction failed: $($process.ExitCode)"
   $llama = Find-UniqueExtracted $extract 'llama-server.exe'
-  $model = Find-UniqueExtracted $extract 'zenz-v3.2-small-Q5_K_M.gguf'
+  $model = Find-UniqueExtracted $extract $modelName
   $scorer = Find-UniqueExtracted $extract 'mozc_zenz_scorer.exe'
   $documentSources = @{
     'DICTIONARY_NOTICES.md' = 'src\data\installer\DICTIONARY_NOTICES.md'
@@ -147,6 +186,12 @@ try {
     'llama.cpp-MIT.txt' = 'src\win32\installer\zenz_runtime\licenses\llama.cpp-MIT.txt'
     'zenz-v3.2-small-gguf.txt' = 'src\win32\installer\zenz_runtime\licenses\zenz-v3.2-small-gguf.txt'
   }
+  if ($Zenz35Runtime) {
+    $documentSources.Remove('Apache-2.0.txt')
+    $documentSources.Remove('zenz-v3.2-small-gguf.txt')
+    $documentSources['THIRD_PARTY_NOTICES.md'] = 'src\win32\installer\zenz_runtime\experiment\licenses\THIRD_PARTY_NOTICES.md'
+    $documentSources['llama.cpp-MIT.txt'] = 'src\win32\installer\zenz_runtime\experiment\licenses\llama.cpp-MIT.txt'
+  }
   foreach ($name in $documentSources.Keys) {
     $installedFile = Find-UniqueExtracted $extract $name
     $sourceFile = Join-Path $Repo $documentSources[$name]
@@ -155,24 +200,34 @@ try {
     $null = Assert-Sha $installedFile $expectedHash
   }
   Write-Host 'MSI_DOCUMENT_LICENSE_IDENTITIES=PASS'
-  $llamaHash = Assert-Sha $llama $archContract.locked.sha256
-  $modelHash = Assert-Sha $model $lock.model.sha256
+  $llamaHash = Assert-Sha $llama $llamaExpectedSha
+  $modelHash = Assert-Sha $model $modelExpectedSha
   Assert-Condition ((Get-PeMachine $llama) -eq $archContract.machine) "llama-server architecture does not match $Architecture"
   Assert-Condition ((Get-PeMachine $scorer) -eq $archContract.machine) "Zenz scorer architecture does not match $Architecture"
+
+  if ($Zenz35Runtime) {
+    # Direct runner consumes the actual binaries/model extracted from this MSI.
+    python (Join-Path $Repo 'tools/zenz35_experiment/runtime.py') smoke (Split-Path -Parent $llama)
+    Assert-Condition ($LASTEXITCODE -eq 0) 'Extracted experimental runtime did not pass smoke'
+  }
 
   New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
   New-Item -ItemType Directory -Path $EvidenceDirectory -Force | Out-Null
   $nameTool = Join-Path $Repo 'tools\release\artifact_name.py'
   Assert-Condition (Test-Path -LiteralPath $nameTool -PathType Leaf) 'Missing canonical artifact namer'
-  $releaseName = @(& python $nameTool --version $ReleaseVersion --os windows --arch $Architecture --format msi)
-  Assert-Condition ($LASTEXITCODE -eq 0 -and $releaseName.Count -eq 1) 'Canonical artifact filename resolution failed'
+  if ($Zenz35Runtime) {
+    $releaseName = @("mozkey-space-v${ReleaseVersion}-zenz35-experiment-windows-${Architecture}.msi")
+  } else {
+    $releaseName = @(& python $nameTool --version $ReleaseVersion --os windows --arch $Architecture --format msi)
+    Assert-Condition ($LASTEXITCODE -eq 0 -and $releaseName.Count -eq 1) 'Canonical artifact filename resolution failed'
+  }
   $dest = Join-Path $OutputDirectory $releaseName[0]
   Assert-Condition (-not (Test-Path -LiteralPath $dest)) "Release candidate already exists: $dest"
   Copy-Item -LiteralPath $SourceMsi -Destination $dest -ErrorAction Stop
   $originalHash = (Get-FileHash -LiteralPath $SourceMsi -Algorithm SHA256).Hash
   $stagedHash = Assert-Sha $dest $originalHash
   $identity = [ordered]@{
-    status = 'UNSIGNED_CANDIDATE_NOT_FOR_RELEASE'
+    status = if ($Zenz35Runtime) { 'UNSIGNED_ZENZ35_EXPERIMENT_NOT_FOR_RELEASE' } else { 'UNSIGNED_CANDIDATE_NOT_FOR_RELEASE' }
     distribution_approved = $false
     signing_provider = $null
     source_inputs_reproducible = $false
@@ -190,7 +245,7 @@ try {
     source_sha = $SourceSha
     github_run_id = $env:GITHUB_RUN_ID
     github_run_attempt = $env:GITHUB_RUN_ATTEMPT
-    github_run_url = if ($env:GITHUB_RUN_ID) { "https://github.com/koyasi777/mozkey/actions/runs/$($env:GITHUB_RUN_ID)" } else { '' }
+    github_run_url = if ($env:GITHUB_RUN_ID -and $env:GITHUB_REPOSITORY) { "https://github.com/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)" } else { '' }
     unsigned_msi_name = [IO.Path]::GetFileName($dest)
     unsigned_msi_sha256 = $stagedHash
     unsigned_msi_size = (Get-Item -LiteralPath $dest).Length
