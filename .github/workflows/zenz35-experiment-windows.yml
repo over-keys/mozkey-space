@@ -168,7 +168,9 @@ jobs:
           $vsCmake = Join-Path $install[0] 'Common7\IDE\CommonExtensions\Microsoft\CMake'
           $env:PATH = (Join-Path $vsCmake 'CMake\bin') + ';' + (Join-Path $vsCmake 'Ninja') + ';' + $env:PATH
           $nativeDir = Join-Path $env:RUNNER_TEMP 'zenz35-windows'
-          python tools/zenz35_experiment/runtime.py build $nativeDir --jobs 4
+          $runtimeArgs = @('tools/zenz35_experiment/runtime.py', 'build', $nativeDir, '--jobs', '4')
+          if ($env:TARGET_ARCH -eq 'arm64') { $runtimeArgs += '--windows-arm64-clangcl' }
+          python @runtimeArgs
           if ($LASTEXITCODE -ne 0) { throw 'Zenz 3.5 runtime build or completion smoke failed' }
           $target = 'src/win32/installer/zenz_runtime/experiment'
           if (Test-Path -LiteralPath $target) { throw 'Refusing to overwrite staged experiment inputs' }

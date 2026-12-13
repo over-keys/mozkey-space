@@ -53,7 +53,9 @@ def patch_entry(source: Path) -> None:
     )
 
 
-def build(output: Path, model: Path | None, jobs: int) -> None:
+def build(output: Path, model: Path | None, jobs: int, arm64_clangcl: bool = False) -> None:
+    if arm64_clangcl and os.name != "nt":
+        raise ValueError("The Windows ARM64 ClangCL profile requires Windows")
     if output.exists():
         raise FileExistsError(f"Use a new scratch directory: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -78,15 +80,31 @@ def build(output: Path, model: Path | None, jobs: int) -> None:
         if actual.strip() != COMMIT:
             raise ValueError("Unexpected llama.cpp commit")
         patch_entry(source)
+        generator_args = (
+            ["-G", "Visual Studio 18 2026", "-A", "ARM64", "-T", "ClangCL",
+             "-DGGML_CPU_ARM_ARCH=armv8-a"]
+            if arm64_clangcl else ["-G", "Ninja"]
+        )
         run(
-            "cmake", "-S", str(source), "-B", str(build_dir), "-G", "Ninja",
+            "cmake", "-S", str(source), "-B", str(build_dir), *generator_args,
             "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=OFF",
             "-DLLAMA_CURL=OFF", "-DLLAMA_BUILD_COMMON=ON", "-DLLAMA_BUILD_SERVER=ON",
             "-DLLAMA_BUILD_EXAMPLES=ON", "-DLLAMA_BUILD_TESTS=OFF",
             "-DGGML_NATIVE=OFF", "-DGGML_OPENMP=OFF", "-DGGML_METAL=OFF",
         )
-        run("cmake", "--build", str(build_dir), "--target", "llama-server", "--parallel", str(jobs))
-        shutil.copy2(build_dir / "bin" / SERVER, stage / SERVER)
+        output_bin = build_dir / "bin"
+        build_config = []
+        if arm64_clangcl:
+            cache = (build_dir / "CMakeCache.txt").read_text(encoding="utf-8")
+            toolset = next((line.split("=", 1)[1] for line in cache.splitlines()
+                            if line.startswith("CMAKE_GENERATOR_TOOLSET:INTERNAL=")), "")
+            if toolset.split(",")[0] != "ClangCL":
+                raise RuntimeError("ARM64 runtime must be configured with ClangCL")
+            output_bin /= "Release"
+            build_config = ["--config", "Release"]
+        run("cmake", "--build", str(build_dir), *build_config,
+            "--target", "llama-server", "--parallel", str(jobs))
+        shutil.copy2(output_bin / SERVER, stage / SERVER)
         shutil.copy2(source / "LICENSE", stage / "llama.cpp-LICENSE")
         (stage / "SOURCE.json").write_text(json.dumps({
             "llama_cpp_repository": SOURCE, "llama_cpp_commit": COMMIT,
@@ -94,6 +112,7 @@ def build(output: Path, model: Path | None, jobs: int) -> None:
             "worker_wrapper_sha256": sha256(Path(__file__).with_name("worker_entry.inc")),
             "model_url": MODEL_URL, "model_sha256": MODEL_SHA,
             "model_license": "CC-BY-SA-4.0", "cpu_only": True,
+            "windows_arm64_clangcl": arm64_clangcl,
         }, indent=2) + "\n", encoding="utf-8")
         smoke(stage)
         stage.rename(output)
@@ -181,12 +200,13 @@ def main() -> None:
     parser.add_argument("directory", type=Path)
     parser.add_argument("--model", type=Path, help="Use a local copy, still checked by SHA-256")
     parser.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1))
+    parser.add_argument("--windows-arm64-clangcl", action="store_true")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     path = args.directory.resolve()
     if args.command == "build":
-        build(path, args.model, args.jobs)
+        build(path, args.model, args.jobs, args.windows_arm64_clangcl)
     else:
         smoke(path)
 

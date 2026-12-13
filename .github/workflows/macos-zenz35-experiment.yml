@@ -45,7 +45,7 @@ jobs:
           command -v cmake
           command -v ninja
           python3 tools/zenz35_experiment/runtime.py build "$RUNNER_TEMP/zenz35-thin"
-          /usr/bin/lipo -verify_arch "$ARCH" "$RUNNER_TEMP/zenz35-thin/llama-server"
+          test "$(/usr/bin/lipo -archs "$RUNNER_TEMP/zenz35-thin/llama-server")" = "$ARCH"
       - uses: actions/upload-artifact@v6
         with:
           name: zenz35-mac-thin-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
