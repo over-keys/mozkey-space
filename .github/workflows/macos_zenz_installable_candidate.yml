@@ -20,6 +20,7 @@ concurrency:
 
 jobs:
   build_installable_candidate_arm64:
+    if: github.ref != 'refs/heads/experiment/zenz-v3.5'
     name: Build installable Universal PKG on Apple Silicon (no CI install)
     runs-on: macos-15
     timeout-minutes: 150
@@ -353,3 +354,6 @@ jobs:
             installable-candidate/intel-audit.txt
           if-no-files-found: error
           retention-days: 30
+  zenz35-experiment-dispatch:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'over-keys/mozkey-space' && github.ref == 'refs/heads/experiment/zenz-v3.5' && inputs.release_version == '1.2.1'
+    uses: ./.github/workflows/macos-zenz35-experiment.yml

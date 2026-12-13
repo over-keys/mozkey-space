@@ -110,10 +110,6 @@
 
     <!-- Check if the user have the administrative privileges. -->
     <Launch Condition="Privileged" Message="Mozkey をインストールするには管理者権限が必要です。" />
-    <?if $(var.ZenzExperiment) = "Yes" ?>
-      <!-- Uses the same IME/service IDs and install path: never replace an existing install. -->
-      <Launch Condition="(NOT UPGRADING AND NOT NEWERVERSIONDETECTED) OR (REMOVE=&quot;ALL&quot;)" Message="Zenz 3.5 experiment: use a clean test machine or VM without Mozkey installed." />
-    <?endif?>
     <Media Id="1" Cabinet="Mozc.cab" EmbedCab="yes" CompressionLevel="high" />
 
     <?if $(var.MozcTIP64ArmPath) == "" and $(var.MozcTIP64XPath) == "" and $(var.MozcUniversalInstaller) == "" ?>
@@ -146,6 +142,9 @@
 
     <UI>
       <Error Id="4000" Message="新しいバージョンの Mozkey が既にインストールされています。" />
+      <?if $(var.ZenzExperiment) = "Yes" ?>
+        <Error Id="4001" Message="Zenz 3.5 experiment: use a clean test machine or VM without Mozkey installed." />
+      <?endif?>
     </UI>
 
     <Feature Id="MozcInstall" Title="Mozkey" Level="1">
@@ -216,6 +215,10 @@
     <CustomAction Id="InstallMozcFirewallRulesRollback" DllEntry="RemoveMozcFirewallRules" Execute="rollback" Impersonate="no" Return="ignore" BinaryRef="mozc_installer_helper.dll" />
     <CustomAction Id="RemoveMozcFirewallRules" DllEntry="RemoveMozcFirewallRules" Execute="deferred" Impersonate="no" Return="ignore" BinaryRef="mozc_installer_helper.dll" />
     <CustomAction Id="NewerVersionError" Error="4000" />
+    <?if $(var.ZenzExperiment) = "Yes" ?>
+      <!-- Same IME/service IDs and install path. Refuse to replace a related product. -->
+      <CustomAction Id="Zenz35CleanInstallError" Error="4001" />
+    <?endif?>
 
     <InstallExecuteSequence>
       <Custom Action="InitialInstallation" After="InstallInitialize" Condition="(NOT (REMOVE=&quot;ALL&quot;)) AND (NOT UPGRADING)" />
@@ -236,6 +239,10 @@
       -->
       <Custom Action="ShutdownServer" Before="InstallValidate" />
       <Custom Action="NewerVersionError" After="FindRelatedProducts" Condition="NEWERVERSIONDETECTED" />
+      <?if $(var.ZenzExperiment) = "Yes" ?>
+        <!-- FindRelatedProducts must populate UPGRADING before this test. -->
+        <Custom Action="Zenz35CleanInstallError" After="NewerVersionError" Condition="UPGRADING AND NOT (REMOVE=&quot;ALL&quot;)" />
+      <?endif?>
       <!--
         RemoveExistingProducts needs to be scheduled between InstallExecute and
         InstallFinalize to correctly deal with errors which occur when the old

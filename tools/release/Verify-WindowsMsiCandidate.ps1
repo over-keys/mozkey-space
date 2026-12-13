@@ -45,19 +45,22 @@ function Get-MsiMetadata([string]$FilePath) {
       [void][Runtime.InteropServices.Marshal]::ReleaseComObject($record)
     }
     $null = $view.Close(); [void][Runtime.InteropServices.Marshal]::ReleaseComObject($view); $view = $null
-    $conditions = @()
+    $sequence = @{}
     if ($Zenz35Runtime) {
-      $view = $db.OpenView('SELECT `Condition` FROM `LaunchCondition`')
+      $view = $db.OpenView('SELECT `Action`, `Condition`, `Sequence` FROM `InstallExecuteSequence`')
       $null = $view.Execute()
       while ($true) {
         $record = $view.Fetch()
         if ($null -eq $record) { break }
-        $conditions += [string]$record.StringData(1)
+        $sequence[[string]$record.StringData(1)] = [pscustomobject]@{
+          Condition = [string]$record.StringData(2)
+          Sequence = [int]$record.IntegerData(3)
+        }
         [void][Runtime.InteropServices.Marshal]::ReleaseComObject($record)
       }
       $null = $view.Close(); [void][Runtime.InteropServices.Marshal]::ReleaseComObject($view); $view = $null
     }
-    return [pscustomobject]@{ Properties=$properties; Files=@($files.ToArray()); LaunchConditions=$conditions }
+    return [pscustomobject]@{ Properties=$properties; Files=@($files.ToArray()); ExecuteSequence=$sequence }
   } finally {
     if ($null -ne $view) { try { $null = $view.Close() } catch {}; [void][Runtime.InteropServices.Marshal]::ReleaseComObject($view) }
     if ($null -ne $db) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($db) }
@@ -150,7 +153,13 @@ Assert-Condition ($props.ProductCode -ine $props.UpgradeCode) 'ProductCode equal
 
 $mustContain = @('mozc_server.exe','mozc_tool.exe','mozc_renderer.exe','mozc_tip64.dll','mozc_zenz_scorer.exe','llama-server.exe',$modelName,'credits_en.html','DICTIONARY_NOTICES.md','SudachiDict-LEGAL.txt','THIRD_PARTY_NOTICES.md','llama.cpp-MIT.txt')
 if ($Zenz35Runtime) {
-  Assert-Condition ($metadata.LaunchConditions -contains '(NOT UPGRADING AND NOT NEWERVERSIONDETECTED) OR (REMOVE="ALL")') 'Clean-install-only launch guard missing'
+  $sequence = $metadata.ExecuteSequence
+  Assert-Condition ($sequence.ContainsKey('FindRelatedProducts') -and
+    $sequence.ContainsKey('Zenz35CleanInstallError') -and
+    $sequence.ContainsKey('InstallInitialize')) 'Clean-install-only guard missing'
+  Assert-Condition ($sequence['Zenz35CleanInstallError'].Condition -ceq 'UPGRADING AND NOT (REMOVE="ALL")' -and
+    $sequence['FindRelatedProducts'].Sequence -lt $sequence['Zenz35CleanInstallError'].Sequence -and
+    $sequence['Zenz35CleanInstallError'].Sequence -lt $sequence['InstallInitialize'].Sequence) 'Unsafe experiment install action order'
   foreach ($baselineName in @('zenz-v3.2-small-Q5_K_M.gguf','zenz-v3.2-small-gguf.txt')) {
     Assert-Condition ($metadata.Files -notcontains $baselineName) "Baseline file packaged in experiment: $baselineName"
   }
