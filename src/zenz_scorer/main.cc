@@ -293,8 +293,12 @@ Options LoadOptions() {
 #endif  // !defined(NDEBUG)
 
   if (options.model_path.empty()) {
-    options.model_path =
-        JoinPath(JoinPath(exe_dir, L"models"), L"zenz-v3.2-small-Q5_K_M.gguf");
+#if defined(MOZKEY_ZENZ35_EXPERIMENT)
+    constexpr wchar_t kModelFile[] = L"zenz-v3.5-xsmall-Q8_0.gguf";
+#else
+    constexpr wchar_t kModelFile[] = L"zenz-v3.2-small-Q5_K_M.gguf";
+#endif
+    options.model_path = JoinPath(JoinPath(exe_dir, L"models"), kModelFile);
   }
 
   options.api_key = GenerateApiKey();
@@ -1079,7 +1083,12 @@ bool LaunchLlamaServer(const Options& options,
   // scorer client, and retaining historical prompt states causes private-memory
   // growth during continuous IME use. Request-level cache_prompt remains
   // enabled, so the current slot can still reuse common prompt prefixes.
+#if defined(MOZKEY_ZENZ35_EXPERIMENT)
+  // The pinned HC4 fork has one slot and no global RAM prompt cache.
+  cmd += L" --no-webui";
+#else
   cmd += L" --cache-ram 0";
+#endif
   cmd += L" --host 127.0.0.1 --port ";
   cmd += std::to_wstring(port);
   // The API key is defense-in-depth for accidental or stale localhost servers.

@@ -27,7 +27,11 @@ namespace {
 constexpr int kDefaultContextSize = 256;
 constexpr int kDefaultThreads = 4;
 constexpr int kDefaultNPredict = 64;
+#if defined(MOZKEY_ZENZ35_EXPERIMENT)
+constexpr char kModelFileName[] = "zenz-v3.5-xsmall-Q8_0.gguf";
+#else
 constexpr char kModelFileName[] = "zenz-v3.2-small-Q5_K_M.gguf";
+#endif
 
 volatile std::sig_atomic_t g_shutdown_requested = 0;
 
@@ -108,7 +112,13 @@ mozc::zenz_scorer::PosixScorerRuntimeOptions LoadRuntimeOptions(
   // Mozkey uses one local scorer client. Retaining historical prompt states in
   // llama-server's global RAM cache causes memory growth during continuous IME
   // use. Request-level cache_prompt remains enabled for current-prefix reuse.
+#if defined(MOZKEY_ZENZ35_EXPERIMENT)
+  // The pinned HC4 fork implements per-slot caching, not --cache-ram.
+  options.llama_server.disable_global_prompt_cache = false;
+  options.llama_server.additional_args = {"--parallel", "1", "--no-webui"};
+#else
   options.llama_server.disable_global_prompt_cache = true;
+#endif
   options.n_predict = kDefaultNPredict;
   return options;
 }

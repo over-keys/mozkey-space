@@ -223,8 +223,17 @@ mozc_cc_test(
     ],
 )
 
+config_setting(
+    name = "zenz35_experiment",
+    define_values = {"mozkey_zenz_experiment": "v35"},
+)
+
 mozc_cc_binary(
     name = "mozc_zenz_scorer",
+    local_defines = select({
+        ":zenz35_experiment": ["MOZKEY_ZENZ35_EXPERIMENT"],
+        "//conditions:default": [],
+    }),
     srcs = select({
         "@platforms//os:linux": ["main_posix.cc"],
         "@platforms//os:macos": ["main_posix.cc"],
