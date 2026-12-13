@@ -55,15 +55,28 @@ def patch_entry(source: Path) -> None:
 
 def patch_windows_arm64_fp16(source: Path) -> None:
     """ClangCL uses Clang's NEON intrinsics despite defining _MSC_VER."""
-    path = source / "ggml/src/ggml-impl.h"
-    text = path.read_text(encoding="utf-8")
-    old = "#if defined(_MSC_VER) || (defined(__CUDACC__) && __CUDACC_VER_MAJOR__ <= 11)"
-    new = ("#if (defined(_MSC_VER) && !defined(__clang__))"
-           " || (defined(__CUDACC__) && __CUDACC_VER_MAJOR__ <= 11)")
-    anchor = f"{old}\n        typedef uint16_t ggml_fp16_internal_t;"
-    if text.count(anchor) != 1:
-        raise ValueError("Pinned NEON FP16 typedef guard not found exactly once")
-    path.write_text(text.replace(anchor, anchor.replace(old, new)), encoding="utf-8")
+    # Both pinned headers declare the type. The CPU header also selects
+    # the NEON vector initializer layout, which follows Clang, not MSVC.
+    patches = (
+        ("ggml/src/ggml-impl.h",
+         "#if defined(_MSC_VER) || (defined(__CUDACC__) && __CUDACC_VER_MAJOR__ <= 11)",
+         "#if (defined(_MSC_VER) && !defined(__clang__))"
+         " || (defined(__CUDACC__) && __CUDACC_VER_MAJOR__ <= 11)",
+         "\n        typedef uint16_t ggml_fp16_internal_t;"),
+        ("ggml/src/ggml-cpu/ggml-cpu-impl.h",
+         "#ifdef _MSC_VER", "#if defined(_MSC_VER) && !defined(__clang__)",
+         "\n\ntypedef uint16_t ggml_fp16_internal_t;"),
+    )
+    updates = []
+    for name, old, new, suffix in patches:
+        path = source / name
+        text = path.read_text(encoding="utf-8")
+        anchor = old + suffix
+        if text.count(anchor) != 1:
+            raise ValueError(f"Pinned NEON FP16 typedef guard not found exactly once in {name}")
+        updates.append((path, text.replace(anchor, new + suffix)))
+    for path, text in updates:
+        path.write_text(text, encoding="utf-8")
 
 
 def build(output: Path, model: Path | None, jobs: int, arm64_clangcl: bool = False) -> None:
