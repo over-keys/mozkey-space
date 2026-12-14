@@ -20670,71 +20670,80 @@ class SpaceZenzEnterTestClient final : public ZenzClient {
 }  // namespace
 
 TEST_F(SessionTest, SpaceZenzEnterCommitsOneValidatedResultOrMozc) {
-  for (const int delay : {0, 1000}) {
-    for (const std::string scenario : {"accepted", "unavailable", "expired"}) {
-      SCOPED_TRACE(::testing::Message() << delay << ":" << scenario);
-      MockEngine engine;
-      auto converter = CreateEngineConverterMock(&engine);
-      Session session(engine);
-      InitSessionToPrecomposition(&session);
-      config::Config config;
-      config::ConfigHandler::GetDefaultConfig(&config);
-      config.set_use_live_conversion(false);
-      config.set_use_zenz_live_correction(true);
-      config.set_use_zenz_synthetic_candidate(true);
-      config.set_zenz_conversion_correction_delay_msec(delay);
-      config.set_defer_live_conversion_display_until_zenz_result(true);
-      config.set_zenz_deferred_presentation_timeout_msec(500);
-      config.set_session_keymap(config::Config::CUSTOM);
-      config.set_custom_keymap_table(
-          "status\tkey\tcommand\nComposition\tSpace\tConvert\n"
-          "Conversion\tEnter\tCommit\n");
-      session.SetConfig(config);
-      session.SetKeyMapManager(std::make_shared<keymap::KeyMapManager>(config));
-      SessionTestPeer peer(session);
-      peer.zenz_live_corrector_() = std::make_unique<ZenzLiveCorrector>(
-          std::make_unique<SpaceZenzEnterTestClient>(
-              scenario == "unavailable" ? "" : "亜衣"));
+  for (const bool framework_submit : {false, true}) {
+    for (const int delay : {0, 1000}) {
+      for (const std::string scenario : {"accepted", "unavailable", "expired"}) {
+        SCOPED_TRACE(::testing::Message() << framework_submit << ":" << delay
+                                         << ":" << scenario);
+        MockEngine engine;
+        auto converter = CreateEngineConverterMock(&engine);
+        Session session(engine);
+        InitSessionToPrecomposition(&session);
+        config::Config config;
+        config::ConfigHandler::GetDefaultConfig(&config);
+        config.set_use_live_conversion(false);
+        config.set_use_zenz_live_correction(true);
+        config.set_use_zenz_synthetic_candidate(true);
+        config.set_zenz_conversion_correction_delay_msec(delay);
+        config.set_defer_live_conversion_display_until_zenz_result(true);
+        config.set_zenz_deferred_presentation_timeout_msec(500);
+        config.set_session_keymap(config::Config::CUSTOM);
+        config.set_custom_keymap_table(
+            "status\tkey\tcommand\nComposition\tSpace\tConvert\n"
+            "Conversion\tEnter\tCommit\n");
+        session.SetConfig(config);
+        session.SetKeyMapManager(std::make_shared<keymap::KeyMapManager>(config));
+        SessionTestPeer peer(session);
+        peer.zenz_live_corrector_() = std::make_unique<ZenzLiveCorrector>(
+            std::make_unique<SpaceZenzEnterTestClient>(
+                scenario == "unavailable" ? "" : "亜衣"));
 
-      commands::Command command;
-      InsertCharacterString("あい", "ai", &session, &command);
-      Segments segments;
-      Segment* segment = segments.add_segment();
-      segment->set_key("あい");
-      AddCandidate("あい", "愛", segment);
-      EXPECT_CALL(*converter, StartConversion(_, _))
-          .WillOnce(DoAll(SetArgPointee<1>(segments), Return(true)));
-      ASSERT_TRUE(SendKey("Space", &session, &command));
-      EXPECT_PREEDIT("あい", command);
-      ASSERT_TRUE(command.output().has_callback());
-      auto stale_callback = command.output().callback().session_command();
-      if (scenario == "expired") {
-        if (!peer.pending_zenz_live_().submitted) {
-          SetSendCommandCommand(
-              commands::SessionCommand::APPLY_ZENZ_LIVE_CORRECTION, &command);
-          *command.mutable_input()->mutable_command() = stale_callback;
-          ASSERT_TRUE(session.SendCommand(&command));
-          stale_callback = command.output().callback().session_command();
+        commands::Command command;
+        InsertCharacterString("あい", "ai", &session, &command);
+        Segments segments;
+        Segment* segment = segments.add_segment();
+        segment->set_key("あい");
+        AddCandidate("あい", "愛", segment);
+        EXPECT_CALL(*converter, StartConversion(_, _))
+            .WillOnce(DoAll(SetArgPointee<1>(segments), Return(true)));
+        ASSERT_TRUE(SendKey("Space", &session, &command));
+        EXPECT_PREEDIT("あい", command);
+        ASSERT_TRUE(command.output().has_callback());
+        auto stale_callback = command.output().callback().session_command();
+        if (scenario == "expired") {
+          if (!peer.pending_zenz_live_().submitted) {
+            SetSendCommandCommand(
+                commands::SessionCommand::APPLY_ZENZ_LIVE_CORRECTION, &command);
+            *command.mutable_input()->mutable_command() = stale_callback;
+            ASSERT_TRUE(session.SendCommand(&command));
+            stale_callback = command.output().callback().session_command();
+          }
+          ASSERT_TRUE(peer.pending_zenz_live_().submitted);
+          peer.pending_zenz_live_().presentation_deadline -=
+              std::chrono::seconds(2);
         }
-        ASSERT_TRUE(peer.pending_zenz_live_().submitted);
-        peer.pending_zenz_live_().presentation_deadline -=
-            std::chrono::seconds(2);
+        if (framework_submit) {
+          SetSendCommandCommand(
+              commands::SessionCommand::SUBMIT_PENDING_SPACE_CONVERSION, &command);
+          ASSERT_TRUE(session.SendCommand(&command));
+        } else {
+          ASSERT_TRUE(SendKey("Enter", &session, &command));
+        }
+        EXPECT_RESULT_AND_KEY(scenario == "accepted" ? "亜衣" : "愛", "あい",
+                              command);
+        EXPECT_FALSE(command.output().has_preedit());
+        EXPECT_FALSE(command.output().has_callback());
+
+        SetSendCommandCommand(
+            commands::SessionCommand::APPLY_ZENZ_LIVE_CORRECTION, &command);
+        *command.mutable_input()->mutable_command() = stale_callback;
+        ASSERT_TRUE(session.SendCommand(&command));
+        EXPECT_FALSE(command.output().has_result());
+
+        SetSendCommandCommand(commands::SessionCommand::SUBMIT, &command);
+        ASSERT_TRUE(session.SendCommand(&command));
+        EXPECT_FALSE(command.output().has_result());
       }
-      ASSERT_TRUE(SendKey("Enter", &session, &command));
-      EXPECT_RESULT_AND_KEY(scenario == "accepted" ? "亜衣" : "愛", "あい",
-                            command);
-      EXPECT_FALSE(command.output().has_preedit());
-      EXPECT_FALSE(command.output().has_callback());
-
-      SetSendCommandCommand(
-          commands::SessionCommand::APPLY_ZENZ_LIVE_CORRECTION, &command);
-      *command.mutable_input()->mutable_command() = stale_callback;
-      ASSERT_TRUE(session.SendCommand(&command));
-      EXPECT_FALSE(command.output().has_result());
-
-      SetSendCommandCommand(commands::SessionCommand::SUBMIT, &command);
-      ASSERT_TRUE(session.SendCommand(&command));
-      EXPECT_FALSE(command.output().has_result());
     }
   }
 }

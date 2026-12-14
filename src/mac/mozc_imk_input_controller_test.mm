@@ -1169,6 +1169,48 @@ TEST_F(MozcImkInputControllerTest, commitText) {
   EXPECT_EQ([controller_ replacementRange].location, NSNotFound);
 }
 
+TEST_F(MozcImkInputControllerTest, FrameworkCommitUsesPendingSpaceResultExactlyOnce) {
+  commands::Output preview;
+  preview.set_consumed(true);
+  preview.set_zenz_live_correction_pending(true);
+  preview.mutable_preedit()->set_cursor(2);
+  auto *segment = preview.mutable_preedit()->add_segment();
+  segment->set_value("あい");
+  segment->set_value_length(2);
+  [controller_ processOutput:&preview client:mock_client_];
+
+  commands::Output result;
+  result.set_consumed(true);
+  result.mutable_result()->set_type(commands::Result::STRING);
+  result.mutable_result()->set_value("愛");
+  EXPECT_CALL(*mock_mozc_client_,
+              SendCommandWithContext(Type(commands::SessionCommand::SUBMIT_PENDING_SPACE_CONVERSION),
+                                     _, NotNull()))
+      .WillOnce(DoAll(SetArgPointee<2>(result), Return(true)));
+
+  [controller_ commitComposition:mock_client_];
+  [controller_ commitComposition:mock_client_];
+  EXPECT_TRUE([@"愛" isEqualToString:mock_client_.insertedText]);
+  EXPECT_EQ([mock_client_ getCounter:"insertText:replacementRange:"], 1);
+}
+
+TEST_F(MozcImkInputControllerTest, FrameworkCommitWithoutSpacePreservesVisibleKana) {
+  commands::Output preview;
+  preview.set_consumed(true);
+  preview.mutable_preedit()->set_cursor(2);
+  auto *segment = preview.mutable_preedit()->add_segment();
+  segment->set_value("あい");
+  segment->set_value_length(2);
+  [controller_ processOutput:&preview client:mock_client_];
+
+  EXPECT_CALL(*mock_mozc_client_,
+              SendCommandWithContext(Type(commands::SessionCommand::SUBMIT), _, NotNull()))
+      .WillOnce(Return(true));
+  [controller_ commitComposition:mock_client_];
+  EXPECT_TRUE([@"あい" isEqualToString:mock_client_.insertedText]);
+  EXPECT_EQ([mock_client_ getCounter:"insertText:replacementRange:"], 1);
+}
+
 TEST_F(MozcImkInputControllerTest, handleConfig) {
   // Does not support multiple-calculation
   config::Config config;

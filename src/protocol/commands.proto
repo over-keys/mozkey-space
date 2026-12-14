@@ -475,6 +475,10 @@ message SessionCommand {
     // Explicit user preference; does not commit a candidate.
     PIN_CANDIDATE = 32;
     UNPIN_CANDIDATE = 33;
+
+    // macOS InputMethodKit commitComposition can bypass the Enter key path.
+    // Submit only an active, deferred conversion started by plain Space.
+    SUBMIT_PENDING_SPACE_CONVERSION = 34;
   }
   required CommandType type = 1;
 

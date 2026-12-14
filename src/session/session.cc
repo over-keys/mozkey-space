@@ -2264,6 +2264,16 @@ bool Session::SendCommand(commands::Command* command) {
     case commands::SessionCommand::SUBMIT:
       result = Commit(command);
       break;
+    case commands::SessionCommand::SUBMIT_PENDING_SPACE_CONVERSION:
+      if (context_->state() == ImeContext::CONVERSION &&
+          HasDeferredZenzLivePresentation() && pending_zenz_live_.pending &&
+          pending_zenz_live_.from_plain_space) {
+        result = CommitPendingSpaceZenz(command);
+      } else {
+        command->mutable_output()->set_consumed(false);
+        return true;
+      }
+      break;
     case commands::SessionCommand::SELECT_CANDIDATE:
       result = SelectCandidate(command);
       break;

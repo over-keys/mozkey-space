@@ -372,6 +372,8 @@ NSString *TrimIncompleteZenzSurrogateEdges(NSString *text) {
   useLiveConversion_ = false;
   useConversionStatusIndicator_ = false;
   useZenzContextAcquisition_ = false;
+  zenzConversionPending_ = false;
+  committingComposition_ = false;
   secureEventInputStateForTest_ = (server == nil) ? 0 : -1;
   // Unit tests inject mock renderer/client objects immediately after
   // construction. Avoid creating production process/IPC dependencies in the
@@ -720,6 +722,9 @@ NSString *TrimIncompleteZenzSurrogateEdges(NSString *text) {
     return;
   }
 
+  zenzConversionPending_ =
+      output->zenz_live_correction_pending() && !output->live_conversion();
+
   DLOG(INFO) << output->Utf8DebugString();
   if (output->has_url()) {
     NSString *url = [NSString stringWithUTF8String:output->url().c_str()];
@@ -928,18 +933,33 @@ NSString *TrimIncompleteZenzSurrogateEdges(NSString *text) {
 }
 
 - (void)commitComposition:(id)sender {
-  if ([composedString_ length] == 0) {
+  if (committingComposition_ || [composedString_ length] == 0) {
     DLOG(INFO) << "Nothing is committed.";
     return;
   }
-  [self commitText:[[composedString_ string] UTF8String] client:sender];
-
+  committingComposition_ = true;
   SessionCommand command;
   Output output;
-  command.set_type(SessionCommand::SUBMIT);
-  mozcClient_->SendCommand(command, &output);
+  bool submitted = false;
+  if (zenzConversionPending_) {
+    // The marked text can still be the kana displayed while Space conversion
+    // is pending. Ask the session for the actual result before inserting text.
+    zenzConversionPending_ = false;
+    [self cancelDelayedSessionCommand];
+    command.set_type(SessionCommand::SUBMIT_PENDING_SPACE_CONVERSION);
+    submitted = mozcClient_->SendCommand(command, &output) &&
+                output.has_result() && !output.result().value().empty();
+  }
+  if (submitted) {
+    [self commitText:output.result().value().c_str() client:sender];
+  } else {
+    [self commitText:[[composedString_ string] UTF8String] client:sender];
+    command.set_type(SessionCommand::SUBMIT);
+    mozcClient_->SendCommand(command, &output);
+  }
   [self clearCandidates];
   [self updateComposedString:nullptr];
+  committingComposition_ = false;
 }
 
 - (id)composedString:(id)sender {
