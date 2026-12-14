@@ -3,7 +3,7 @@ name: macOS release candidate (Universal PKG, not notarized)
 # Installable unsigned PKG for review: no CI installation or publication.
 on:
   push:
-    branches: ['integration/upstream-1.2.0']
+    branches: ['integration/upstream-1.2.0', 'fix/mac-deferred-space-commit']
   workflow_dispatch:
     inputs:
       release_version:
@@ -24,7 +24,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 150
     env:
-      EXPECTED_RELEASE_VERSION: ${{ inputs.release_version || '1.2.0' }}
+      EXPECTED_RELEASE_VERSION: ${{ inputs.release_version || (github.ref_name == 'fix/mac-deferred-space-commit' && '1.2.1') || '1.2.0' }}
     steps:
       - name: Checkout source without persisted credentials
         uses: actions/checkout@v6
@@ -37,10 +37,10 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" = push ]]; then
-            test "$GITHUB_REF" = refs/heads/integration/upstream-1.2.0
+            [[ "$GITHUB_REF" = refs/heads/integration/upstream-1.2.0 || "$GITHUB_REF" = refs/heads/fix/mac-deferred-space-commit ]]
           else
             test "$GITHUB_EVENT_NAME" = workflow_dispatch
-            [[ "$GITHUB_REF" = refs/heads/main || "$GITHUB_REF" = refs/heads/integration/upstream-1.2.0 ]]
+            [[ "$GITHUB_REF" = refs/heads/main || "$GITHUB_REF" = refs/heads/integration/upstream-1.2.0 || "$GITHUB_REF" = refs/heads/fix/mac-deferred-space-commit ]]
           fi
           test "$GITHUB_REPOSITORY" = over-keys/mozkey-space
           test "$(/usr/bin/uname -m)" = arm64
@@ -143,7 +143,7 @@ jobs:
             //config:config_handler_test //composer:composer_test //session:session_test \
             //session:zenz_context_request_test //session:keymap_test \
             //session:session_handler_test //engine:engine_converter_test \
-            //gui/config_dialog:config_dialog_ui_test
+            //mac:mozc_imk_input_controller_test //gui/config_dialog:config_dialog_ui_test
 
       - name: Build separate installable candidate PKG (never install in CI)
         working-directory: ./src
@@ -274,7 +274,7 @@ jobs:
     runs-on: macos-15-intel
     timeout-minutes: 45
     env:
-      EXPECTED_RELEASE_VERSION: ${{ inputs.release_version || '1.2.0' }}
+      EXPECTED_RELEASE_VERSION: ${{ inputs.release_version || (github.ref_name == 'fix/mac-deferred-space-commit' && '1.2.1') || '1.2.0' }}
     steps:
       - name: Checkout identical source
         uses: actions/checkout@v6
