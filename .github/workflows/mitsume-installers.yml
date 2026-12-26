@@ -1,0 +1,202 @@
+name: Mitsume experiment installers
+on:
+  push:
+    branches: [experiment/mitsume]
+    paths:
+      - '.github/workflows/mitsume-installers.yml'
+      - 'tools/mitsume/stage_windows.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: mitsume-installers-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows-x64:
+    name: Build and inspect unsigned Windows x64 MSI
+    if: github.ref == 'refs/heads/experiment/mitsume'
+    runs-on: windows-2025
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Prepare the normal daily dictionary
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: utf-8
+        run: ./tools/dictionary/prepare_daily_dictionary.ps1
+
+      - name: Install Dependencies
+        shell: cmd
+        working-directory: .\src
+        # This command uses src/third_party_cache as the download cache.
+        run: |
+          python build_tools/update_deps.py
+
+      - name: Build Qt
+        shell: cmd
+        working-directory: .\src
+        run: |
+          python build_tools/build_qt.py --release --confirm_license
+
+      # This is needed only for GitHub Actions where free disk space is quite limited.
+      - name: Delete Qt src to save disk space
+        shell: cmd
+        working-directory: .\src
+        run: |
+          rmdir third_party\qt_src /s /q
+
+      - name: Prepare CRT redist directory expected by WiX
+        shell: pwsh
+        run: |
+          $expectedDir = "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Redist\MSVC\14.50.35710\x64\Microsoft.VC145.CRT"
+
+          $requiredDlls = @(
+            "msvcp140.dll",
+            "msvcp140_1.dll",
+            "msvcp140_2.dll",
+            "vcruntime140.dll",
+            "vcruntime140_1.dll"
+          )
+
+          $searchRoots = @(
+            "C:\Program Files\Microsoft Visual Studio\2022",
+            "C:\Program Files\Microsoft Visual Studio\17",
+            "C:\Program Files\Microsoft Visual Studio\18",
+            "C:\Program Files (x86)\Microsoft Visual Studio\2022",
+            "C:\Program Files (x86)\Microsoft Visual Studio\17",
+            "C:\Program Files (x86)\Microsoft Visual Studio\18"
+          ) | Where-Object { Test-Path $_ }
+
+          Write-Host "Expected CRT redist dir:"
+          Write-Host $expectedDir
+
+          Write-Host "Search roots:"
+          $searchRoots | ForEach-Object { Write-Host $_ }
+
+          New-Item -ItemType Directory -Force $expectedDir | Out-Null
+
+          foreach ($dll in $requiredDlls) {
+            $source = Get-ChildItem -Path $searchRoots -Recurse -Filter $dll -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match "\\x64\\Microsoft\.VC[0-9]+\.CRT\\" } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1
+
+            if (-not $source) {
+              Write-Host "Available CRT directories:"
+              Get-ChildItem -Path $searchRoots -Recurse -Directory -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match "\\x64\\Microsoft\.VC[0-9]+\.CRT$" } |
+                Select-Object FullName
+
+              throw "Required CRT DLL was not found: $dll"
+            }
+
+            $destination = Join-Path $expectedDir $dll
+            Copy-Item $source.FullName $destination -Force
+            Write-Host "Copied $dll"
+            Write-Host "  from: $($source.FullName)"
+            Write-Host "  to:   $destination"
+          }
+
+          Write-Host "Prepared CRT redist directory:"
+          Get-ChildItem $expectedDir | Select-Object FullName
+
+      - name: Stage pinned Nano worker and licenses
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "Visual Studio C++ tools not found" }
+          & (Join-Path $vs "Common7\Tools\Launch-VsDevShell.ps1") -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          rustup target add x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "Rust target setup failed" }
+          python tools/mitsume/stage_windows.py
+          if ($LASTEXITCODE -ne 0) { throw "Mitsume staging failed" }
+
+      - name: Build Windows x64 package
+        shell: cmd
+        working-directory: src
+        env:
+          ANDROID_NDK_HOME: ""
+        run: bazelisk build --config=oss_windows --config=release_build --define=mozkey_mitsume_nano=1 //:package
+
+      - name: Inspect MSI and record checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python tools/mitsume/stage_windows.py --verify-msi src/bazel-bin/win32/installer/Mozc64.msi
+          if ($LASTEXITCODE -ne 0) { throw "MSI validation failed" }
+          New-Item -ItemType Directory -Path dist-mitsume | Out-Null
+          $name = "mozkey-space-mitsume-windows-x64.msi"
+          Copy-Item src/bazel-bin/win32/installer/Mozc64.msi "dist-mitsume/$name"
+          $digest = (Get-FileHash "dist-mitsume/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$digest  $name" | Set-Content -Encoding ascii dist-mitsume/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: mozkey-space-mitsume-windows-x64
+          path: dist-mitsume/
+          if-no-files-found: error
+
+  macos-arm64:
+    name: Build and exercise Apple Silicon PKG
+    if: github.ref == 'refs/heads/experiment/mitsume'
+    runs-on: macos-15
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Prepare the normal daily dictionary
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: utf-8
+        run: ./tools/dictionary/prepare_daily_dictionary.ps1
+
+      - name: Install dependencies
+        working-directory: ./src
+        run: |
+          python3 build_tools/update_deps.py
+
+      - name: Build native Qt
+        working-directory: ./src
+        run: |
+          python3 build_tools/build_qt.py \
+            --release \
+            --confirm_license \
+            --macos_cpus=arm64
+
+      - name: Stage pinned Mitsume and Zenz runtimes
+        shell: /bin/zsh {0}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          python3 tools/mitsume/stage_macos.py
+          runtime="$RUNNER_TEMP/mozkey-mitsume-zenz-runtime"
+          src/mac/installer/zenz_runtime/build_universal_runtime.zsh "$runtime"
+          src/mac/installer/zenz_runtime/stage_runtime_assets.zsh "$runtime"
+
+      - name: Build and validate installable package with both runtimes
+        shell: /bin/zsh {0}
+        working-directory: src
+        run: |
+          set -euo pipefail
+          flags=(--config=oss_macos --config=release_build --macos_cpus=arm64
+            --define=macos_mitsume_runtime=1 --define=macos_zenz_runtime=1
+            --define=MOZKEY_INSTALLABLE=1)
+          bazelisk build "${flags[@]}" //mac:package //mitsume:nano_process_test
+          python3 ../tools/mitsume/verify_macos.py --zenz bazel-bin/mac/Mozc.pkg bazel-bin/mitsume/nano_process_test
+          mkdir ../dist-mitsume
+          cp bazel-bin/mac/Mozc.pkg ../dist-mitsume/mozkey-space-mitsume-macos-arm64.pkg
+          cd ../dist-mitsume
+          shasum -a 256 mozkey-space-mitsume-macos-arm64.pkg > SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: mozkey-space-mitsume-macos-arm64
+          path: dist-mitsume/
+          if-no-files-found: error
