@@ -133,8 +133,10 @@ class CandidateList final {
   void set_name(std::string name) { name_ = std::move(name); }
   absl::string_view name() const { return name_; }
 
-  void set_page_size(size_t page_size) { page_size_ = page_size; }
+  void set_page_size(size_t page_size);
   size_t page_size() const { return page_size_; }
+  void SetScrolling(bool fixed_pages, size_t scroll_margin);
+  bool fixed_pages() const { return fixed_pages_; }
 
   // Accessors
   size_t size() const { return candidates_.size(); }
@@ -152,6 +154,24 @@ class CandidateList final {
     return {begin, std::min(size(), begin + page_size_)};
   }
 
+  // The last fixed page may be short. Continuous scrolling keeps the
+  // viewport full whenever enough candidates exist.
+  std::pair<size_t, size_t> GetVisibleRange() const {
+    const size_t count = std::min(size() - first_visible_index_, page_size_);
+    return {first_visible_index_, first_visible_index_ + count};
+  }
+  absl::Span<const Candidate> visible_candidates() const {
+    const auto [begin, end] = GetVisibleRange();
+    if (begin == end) {
+      return {};
+    }
+    return absl::MakeSpan(candidates_.data() + begin, end - begin);
+  }
+  // Restore a focused candidate's relative row after rebuilding a list.
+  void SetFocusedVisibleRow(size_t row);
+  // Clone() rebuilds candidates and restores their focused ID first.
+  void RestoreFocusedViewportFrom(const CandidateList& source);
+
   bool focused() const { return focused_; }
   void set_focused(bool focused) { focused_ = focused; }
   bool rotate() const { return rotate_; }
@@ -167,8 +187,8 @@ class CandidateList final {
   }
 
   // Operations
-  void MoveFirst() { focused_index_ = 0; }
-  void MoveLast() { focused_index_ = last_index(); }
+  void MoveFirst() { SetFocusedIndex(0); }
+  void MoveLast() { SetFocusedIndex(size() == 0 ? 0 : last_index()); }
   bool MoveNext();
   bool MovePrev();
   bool MoveNextPage();
@@ -176,12 +196,23 @@ class CandidateList final {
   bool MoveNextAttributes(Attributes attributes);
   bool MoveToAttributes(Attributes attributes);
   bool MoveToId(int id);
-  // Move the focus to the index from the beginning of the current
-  // page.  This is a function for shortcut key operation.
+  // Move to an index within the logical page (legacy page API).
   bool MoveToPageIndex(size_t index);
+  // Move to a row in the exact range used for the displayed shortcuts.
+  bool MoveToVisibleIndex(size_t index);
+  // Select a row in the fixed page of the depth-first flattened list, as
+  // exposed by FillAllCandidateWords to application-owned candidate UIs.
+  bool MoveToFlattenedPageIndex(size_t index, size_t page_size);
 
  private:
   CandidateList* mutable_focused_subcandidate_list();
+  enum class Movement { kDirect, kNext, kPrev };
+  void SetFocusedIndex(size_t index, Movement movement = Movement::kDirect);
+  void EnsureFocusVisible(Movement movement = Movement::kDirect);
+  bool MoveToRangeIndex(size_t index, std::pair<size_t, size_t> range);
+  size_t FlattenedSize() const;
+  bool GetFlattenedFocusedIndex(size_t* index) const;
+  bool MoveToFlattenedIndex(size_t* index);
 
   static bool IsFirst(size_t index) { return index == 0; }
   bool IsLast(size_t index) const { return index == size() - 1; }
@@ -195,6 +226,9 @@ class CandidateList final {
 
   size_t page_size_;
   size_t focused_index_;
+  size_t first_visible_index_ = 0;
+  bool fixed_pages_ = false;
+  size_t scroll_margin_ = 1;
   std::string name_;
   std::vector<Candidate> candidates_;
 

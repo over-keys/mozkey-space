@@ -30,6 +30,22 @@ class ConfigWireCompatibilityTests(unittest.TestCase):
         self.assertEqual(fields['zenz_conversion_correction_delay_msec'].number, 1050)
         self.assertEqual(fields['allow_zenz_emoji_changes'].number, 1051)
         self.assertEqual(fields['ruby_window_placement_mode'].number, 1069)
+        self.assertEqual(fields['use_mode_indicator_on_focus'].number, 1073)
+        self.assertEqual(fields['use_mitsume_unified_ranking'].number, 1414)
+        self.assertEqual(fields['mitsume_model'].number, 1415)
+
+    def test_mitsume_is_an_independent_opt_in(self):
+        config = self.config(zenz_conversion_correction_delay_msec=0,
+                             use_zenz_live_correction=True)
+        self.assertFalse(config.use_mitsume_unified_ranking)
+        for enabled in [True, False]:
+            config.use_mitsume_unified_ranking = enabled
+            config.mitsume_model = 1
+            config = self.config.FromString(config.SerializeToString())
+            self.assertEqual(config.use_mitsume_unified_ranking, enabled)
+            self.assertEqual(config.mitsume_model, 1)
+            self.assertTrue(config.use_zenz_live_correction)
+            self.assertEqual(config.zenz_conversion_correction_delay_msec, 0)
 
     def test_legacy_absent_zero_and_nonzero_delay_keep_emoji_disabled(self):
         # Captures the old wire contract independently of the new serializer.

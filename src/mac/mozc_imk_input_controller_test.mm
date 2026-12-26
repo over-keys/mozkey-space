@@ -33,9 +33,11 @@
 #import <Foundation/Foundation.h>
 
 #import "mac/KeyCodeMap.h"
+#import <IOKit/hidsystem/ev_keymap.h>
 
 #include <objc/objc-class.h>
 
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <utility>
@@ -46,10 +48,17 @@
 #include "absl/time/time.h"
 #include "base/mac/mac_util.h"
 #include "client/client_mock.h"
+#include "composer/key_event_util.h"
+#include "composer/key_parser.h"
+#include "mitsume/mac_runtime.h"
 #include "protocol/candidate_window.pb.h"
 #include "renderer/renderer_interface.h"
 #include "testing/gmock.h"
 #include "testing/gunit.h"
+
+@interface MozcImkInputController (CallbackTestAccess)
+- (void)dispatchSessionCommand:(const mozc::commands::SessionCommand *)command client:(id)sender;
+@end
 
 @interface MockIMKServer : NSObject <ServerCallback> {
   // The controller which accepts user's clicks
@@ -99,6 +108,9 @@
 @property(readwrite, assign) NSRect expectedCursor;
 @property(readwrite) NSDictionary *expectedAttributes;
 @property(readwrite, assign) NSRange expectedRange;
+@property(nonatomic) BOOL reportZeroLength;
+@property(nonatomic) BOOL truncatePrefix;
+@property(nonatomic) BOOL moveAfterRead;
 @property(readonly) int lastCharacterIndex;
 @property(readonly) NSRange lastMarkedSelectionRange;
 @property(readonly) std::string selectedMode;
@@ -166,7 +178,7 @@
 }
 
 - (NSInteger)length {
-  return [attributedString_ length];
+  return self.reportZeroLength ? 0 : [attributedString_ length];
 }
 
 - (NSAttributedString *)attributedSubstringFromRange:(NSRange)range {
@@ -174,6 +186,8 @@
   counters_[std::string("attributedSubstringFromRange:") +
             std::to_string(range.location) + ":" +
             std::to_string(range.length)]++;
+  if (self.truncatePrefix && range.length > 0) --range.length;
+  if (self.moveAfterRead) ++expectedRange.location;
   return [attributedString_ attributedSubstringFromRange:range];
 }
 
@@ -193,6 +207,25 @@
 - (void)overrideKeyboardWithKeyboardNamed:(NSString *)newLayout {
   counters_["overrideKeyboardWithKeyboardNamed:"]++;
   overriddenLayout_ = newLayout;
+}
+@end
+
+// Record the actual native dictionaries instead of assuming that IMK assigns
+// the same marked-clause attribute on every OS version or every call.
+@interface StyleRecordingInputController : MozcImkInputController
+@property(nonatomic, strong) NSMutableArray<NSDictionary *> *recordedStyles;
+@end
+
+@implementation StyleRecordingInputController
+- (NSDictionary *)markForStyle:(NSInteger)style atRange:(NSRange)range {
+  NSDictionary *attributes = [super markForStyle:style atRange:range];
+  if (self.recordedStyles != nil) {
+    [self.recordedStyles addObject:@{
+      @"style" : @(style), @"range" : [NSValue valueWithRange:range],
+      @"attributes" : attributes == nil ? @{} : [attributes copy]
+    }];
+  }
+  return attributes;
 }
 @end
 
@@ -278,7 +311,7 @@ class MozcImkInputControllerTest : public testing::Test {
 
   void SetUpController() {
     // Initialize MozcImkInputController for testing by setting initWithServer to nil.
-    controller_ = [[MozcImkInputController alloc] initWithServer:nil
+    controller_ = [[StyleRecordingInputController alloc] initWithServer:nil
                                                         delegate:nil
                                                           client:mock_client_];
     mock_server_.expectedController = controller_;
@@ -399,6 +432,249 @@ BOOL SendKeyEvent(unsigned short keyCode, MozcImkInputController *controller, Mo
   return [controller handleEvent:kanaKeyEvent client:client];
 }
 
+// Exercise the actual controller entry point, using no global event source.
+static NSEvent *ModifierReplayEvent(unsigned short code, NSEventModifierFlags flags,
+                                    NSString *characters = nil) {
+  return [NSEvent keyEventWithType:(characters ? NSEventTypeKeyDown : NSEventTypeFlagsChanged)
+                          location:NSZeroPoint
+                     modifierFlags:flags
+                         timestamp:0
+                      windowNumber:0
+                           context:nil
+                        characters:(characters ?: @"")
+       charactersIgnoringModifiers:(characters ?: @"")
+                         isARepeat:NO
+                           keyCode:code];
+}
+
+TEST_F(MozcImkInputControllerTest, SideShiftTapAndChordReachClient) {
+  controller_.mode = commands::HIRAGANA;
+  controller_.secureEventInputStateForTest = 0;
+  commands::Output output;
+  output.set_consumed(true);
+  commands::KeyEvent tap, chord;
+  EXPECT_CALL(*mock_mozc_client_, SendKeyWithContext(_, _, NotNull()))
+      .WillOnce(DoAll(SaveArg<0>(&tap), SetArgPointee<2>(output), Return(true)))
+      .WillOnce(DoAll(SaveArg<0>(&chord), SetArgPointee<2>(output), Return(true)));
+  const auto shift = NSEventModifierFlagShift;
+  EXPECT_FALSE([controller_ handleEvent:ModifierReplayEvent(kVK_Shift, shift) client:mock_client_]);
+  ASSERT_TRUE([controller_ handleEvent:ModifierReplayEvent(kVK_Shift, 0) client:mock_client_]);
+  ASSERT_EQ(tap.modifier_keys_size(), 2);
+  EXPECT_EQ(tap.modifier_keys(0), commands::KeyEvent::SHIFT);
+  EXPECT_EQ(tap.modifier_keys(1), commands::KeyEvent::LEFT_SHIFT);
+  EXPECT_FALSE([controller_ handleEvent:ModifierReplayEvent(kVK_RightShift, shift)
+                                 client:mock_client_]);
+  ASSERT_TRUE([controller_ handleEvent:ModifierReplayEvent(kVK_Tab, shift, @"\t")
+                                client:mock_client_]);
+  EXPECT_EQ(chord.special_key(), commands::KeyEvent::TAB);
+  ASSERT_EQ(chord.modifier_keys_size(), 2);
+  EXPECT_EQ(chord.modifier_keys(1), commands::KeyEvent::RIGHT_SHIFT);
+  EXPECT_FALSE([controller_ handleEvent:ModifierReplayEvent(kVK_RightShift, 0)
+                                 client:mock_client_]);
+}
+
+TEST_F(MozcImkInputControllerTest, CommandRoutesNeverSynthesizeShiftTap) {
+  controller_.mode = commands::HIRAGANA;
+  EXPECT_CALL(*mock_mozc_client_, SendKeyWithContext(_, _, _)).Times(0);
+  for (int secure : {0, 1}) {
+    controller_.secureEventInputStateForTest = secure;
+    for (unsigned short code : {kVK_Command, kVK_RightCommand}) {
+      for (bool delivered : {false, true}) {
+        for (NSEventModifierFlags extra : {NSEventModifierFlags(0),
+                                           NSEventModifierFlags(NSEventModifierFlagShift)}) {
+          const auto flags = extra | NSEventModifierFlagCommand;
+          if (extra) {
+            EXPECT_FALSE([controller_ handleEvent:ModifierReplayEvent(kVK_Shift, extra)
+                                           client:mock_client_]);
+          }
+          EXPECT_FALSE([controller_ handleEvent:ModifierReplayEvent(code, flags)
+                                         client:mock_client_]);
+          if (delivered) {
+            EXPECT_FALSE([controller_ handleEvent:ModifierReplayEvent(kVK_ANSI_K, flags, @"k")
+                                           client:mock_client_]);
+          }
+          EXPECT_FALSE([controller_ handleEvent:ModifierReplayEvent(code, extra)
+                                         client:mock_client_]);
+          if (extra) {
+            EXPECT_FALSE([controller_ handleEvent:ModifierReplayEvent(kVK_Shift, 0)
+                                           client:mock_client_]);
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST_F(MozcImkInputControllerTest, ImkCommandSideSurvivesStrippedKeyDown) {
+  controller_.mode = commands::HIRAGANA;
+  controller_.secureEventInputStateForTest = 0;
+  auto send = [&](NSEventModifierFlags flags) {
+    return [controller_ handleEvent:ModifierReplayEvent(kVK_ANSI_K, flags, @"k")
+                              client:mock_client_];
+  };
+  commands::Output marked;
+  marked.set_consumed(true);
+  auto *preedit = marked.mutable_preedit();
+  preedit->set_cursor(1);
+  auto *segment = preedit->add_segment();
+  segment->set_annotation(commands::Preedit::Segment::UNDERLINE);
+  segment->set_value("か");
+  segment->set_value_length(1);
+  commands::KeyEvent binding;
+  KeyInformation info;
+  ASSERT_TRUE(KeyParser::ParseKey("RightCommand k", &binding));
+  ASSERT_TRUE(KeyEventUtil::GetKeyInformation(binding, &info));
+  marked.add_mac_command_binding(info);
+  [controller_ processOutput:&marked client:mock_client_];
+  const auto cmd = NSEventModifierFlagCommand;
+  auto change = [&](unsigned short code, NSEventModifierFlags flags) {
+    EXPECT_FALSE([controller_ handleEvent:ModifierReplayEvent(code, flags) client:mock_client_]);
+  };
+  EXPECT_CALL(*mock_mozc_client_, TestSendKeyWithContext(_, _, _)).Times(0);
+  EXPECT_CALL(*mock_mozc_client_, SendKeyWithContext(_, _, _)).Times(0);
+  change(kVK_Command, cmd);
+  EXPECT_FALSE(send(cmd));
+  change(kVK_Command, 0);
+  change(kVK_Command, cmd);
+  change(kVK_Command, cmd);
+  EXPECT_FALSE(send(cmd));
+  change(kVK_Command, 0);
+  change(kVK_Command, 0);
+  change(kVK_RightCommand, cmd);
+  change(kVK_RightCommand, 0);
+  EXPECT_FALSE(send(cmd));
+  change(kVK_RightCommand, 0);
+  controller_.secureEventInputStateForTest = 1;
+  change(kVK_RightCommand, cmd);
+  change(kVK_RightCommand, cmd);
+  controller_.secureEventInputStateForTest = 0;
+  EXPECT_FALSE(send(cmd));
+  change(kVK_RightCommand, 0);
+  ASSERT_TRUE(Mock::VerifyAndClearExpectations(mock_mozc_client_));
+  for (int copies : {1, 2}) {
+    [controller_ processOutput:&marked client:mock_client_];
+    commands::KeyEvent sent;
+    commands::Output converted = marked;
+    converted.mutable_preedit()->mutable_segment(0)->set_value("カ");
+    EXPECT_CALL(*mock_mozc_client_, TestSendKeyWithContext(_, _, _)).Times(0);
+    EXPECT_CALL(*mock_mozc_client_, SendKeyWithContext(_, _, NotNull()))
+        .WillOnce(DoAll(SaveArg<0>(&sent), SetArgPointee<2>(converted), Return(true)));
+    for (int i = 0; i < copies; ++i) change(kVK_RightCommand, cmd);
+    ASSERT_TRUE(send(cmd));
+    EXPECT_EQ(KeyEventUtil::GetModifiers(sent), KeyEventUtil::GetModifiers(binding));
+    EXPECT_TRUE([[[controller_ composedString:nil] string] isEqualToString:@"カ"]);
+    for (int i = 0; i < copies; ++i) change(kVK_RightCommand, 0);
+    ASSERT_TRUE(Mock::VerifyAndClearExpectations(mock_mozc_client_));
+  }
+}
+
+TEST_F(MozcImkInputControllerTest, MacCommandShortcutIsOptInAndKeepsRawInput) {
+  controller_.mode = commands::HIRAGANA;
+  controller_.secureEventInputStateForTest = 0;
+  const auto right = NSEventModifierFlagCommand | NX_DEVICERCMDKEYMASK;
+  const auto left = NSEventModifierFlagCommand | NX_DEVICELCMDKEYMASK;
+  auto send = [&](NSEventModifierFlags flags) {
+    return [controller_ handleEvent:ModifierReplayEvent(kVK_ANSI_K, flags, @"k")
+                              client:mock_client_];
+  };
+  commands::Output marked;
+  marked.set_consumed(true);
+  auto *preedit = marked.mutable_preedit();
+  preedit->set_cursor(1);
+  auto *segment = preedit->add_segment();
+  segment->set_annotation(commands::Preedit::Segment::UNDERLINE);
+  segment->set_value("か");
+  segment->set_value_length(1);
+  commands::KeyEvent binding;
+  KeyInformation info;
+  ASSERT_TRUE(KeyParser::ParseKey("RightCommand k", &binding));
+  ASSERT_TRUE(KeyEventUtil::GetKeyInformation(binding, &info));
+  EXPECT_CALL(*mock_mozc_client_, TestSendKeyWithContext(_, _, _)).Times(0);
+  EXPECT_CALL(*mock_mozc_client_, SendKeyWithContext(_, _, _)).Times(0);
+  EXPECT_FALSE(send(right));
+  [controller_ processOutput:&marked client:mock_client_];
+  EXPECT_FALSE(send(right));  // No opt-in, including older servers.
+  marked.add_mac_command_binding(info);
+  [controller_ processOutput:&marked client:mock_client_];
+  EXPECT_FALSE(send(left));
+  EXPECT_FALSE(send(NSEventModifierFlagCommand));
+  EXPECT_FALSE([controller_ handleEvent:ModifierReplayEvent(kVK_ANSI_C, right, @"c")
+                                 client:mock_client_]);
+  controller_.secureEventInputStateForTest = 1;
+  EXPECT_FALSE(send(right));
+  controller_.secureEventInputStateForTest = 0;
+  EXPECT_FALSE(send(right));  // Secure transition invalidated the binding.
+  [controller_ processOutput:&marked client:mock_client_];
+  [controller_ deactivateServer:mock_client_];
+  EXPECT_FALSE(send(right));
+  ASSERT_TRUE(Mock::VerifyAndClearExpectations(mock_mozc_client_));
+  [controller_ updateComposedString:nullptr];
+  commands::KeyEvent sent;
+  commands::Context context;
+  commands::Output pending = marked;
+  pending.mutable_preedit()->mutable_segment(0)->set_value("ｋ");
+  commands::Output converted = marked;
+  converted.mutable_preedit()->mutable_segment(0)->set_value("カ");
+  EXPECT_CALL(*mock_mozc_client_, TestSendKeyWithContext(_, _, _)).Times(0);
+  EXPECT_CALL(*mock_mozc_client_, SendKeyWithContext(_, _, NotNull()))
+      .WillOnce(DoAll(SetArgPointee<2>(pending), Return(true)))
+      .WillOnce(DoAll(SetArgPointee<2>(marked), Return(true)))
+      .WillOnce(DoAll(SaveArg<0>(&sent), SaveArg<1>(&context),
+                      SetArgPointee<2>(converted), Return(true)));
+
+  // A preedit alone does not populate the raw keystroke buffer.
+  ASSERT_TRUE(send(0));
+  ASSERT_TRUE([controller_ handleEvent:ModifierReplayEvent(kVK_ANSI_A, 0, @"a")
+                                client:mock_client_]);
+  ASSERT_TRUE([[[controller_ composedString:nil] string] isEqualToString:@"か"]);
+  NSAttributedString *before = [controller_ originalString:mock_client_];
+  ASSERT_TRUE([before isKindOfClass:[NSAttributedString class]]);
+  ASSERT_TRUE([before.string isEqualToString:@"ka"]);
+  const auto reads = [mock_client_ getCounter:"selectedRange"];
+  ASSERT_TRUE(send(right));
+  NSAttributedString *after = [controller_ originalString:mock_client_];
+  ASSERT_TRUE([after isKindOfClass:[NSAttributedString class]]);
+  EXPECT_TRUE([after.string isEqualToString:@"ka"]);
+  EXPECT_TRUE([after isEqualToAttributedString:before]);
+  EXPECT_EQ([mock_client_ getCounter:"selectedRange"], reads);
+  EXPECT_EQ(sent.key_code(), 'k');
+  EXPECT_FALSE(sent.has_key_string());
+  EXPECT_EQ(KeyEventUtil::GetModifiers(sent), KeyEventUtil::GetModifiers(binding));
+  EXPECT_FALSE(context.has_preceding_text());
+  EXPECT_FALSE(context.has_following_text());
+  EXPECT_TRUE([[[controller_ composedString:nil] string] isEqualToString:@"カ"]);
+  [controller_ updateComposedString:nullptr];
+  EXPECT_TRUE([[[controller_ originalString:mock_client_] string] isEqualToString:@""]);
+  EXPECT_TRUE([before.string isEqualToString:@"ka"]);
+}
+
+TEST_F(MozcImkInputControllerTest, CallbackRechecksClientAndSecureInput) {
+  MockClient *other = [[MockClient alloc] init];
+  const int reads = [mock_client_ getCounter:"selectedRange"];
+  const int other_reads = [other getCounter:"selectedRange"];
+  EXPECT_CALL(*mock_mozc_client_, SendCommandWithContext(_, _, _)).Times(0);
+  commands::SessionCommand callback;
+  for (auto type : {commands::SessionCommand::RESUME_COMMAND_SEQUENCE,
+                    commands::SessionCommand::CONVERT_REVERSE,
+                    commands::SessionCommand::UNDO}) {
+    callback.set_type(type);
+    controller_.secureEventInputStateForTest = 1;
+    [controller_ dispatchSessionCommand:&callback client:mock_client_];
+    controller_.secureEventInputStateForTest = 0;
+    [controller_ dispatchSessionCommand:&callback client:other];
+    [controller_ dispatchSessionCommand:&callback client:nil];
+  }
+  EXPECT_EQ([mock_client_ getCounter:"selectedRange"], reads);
+  EXPECT_EQ([other getCounter:"selectedRange"], other_reads);
+  ASSERT_TRUE(Mock::VerifyAndClearExpectations(mock_mozc_client_));
+  callback.set_type(commands::SessionCommand::RESUME_COMMAND_SEQUENCE);
+  EXPECT_CALL(*mock_mozc_client_,
+              SendCommandWithContext(Type(commands::SessionCommand::RESUME_COMMAND_SEQUENCE),
+                                     _, NotNull()))
+      .WillOnce(Return(false));
+  [controller_ dispatchSessionCommand:&callback client:mock_client_];
+}
+
 TEST_F(MozcImkInputControllerTest, UpdateComposedString) {
   // If preedit is nullptr, it still calls setMarkedText, with an empty string.
   NSMutableAttributedString *expected = [[NSMutableAttributedString alloc] initWithString:@""];
@@ -494,6 +770,244 @@ TEST_F(MozcImkInputControllerTest,
   EXPECT_EQ([[actual attributesAtIndex:0 effectiveRange:nullptr] count], 0);
   EXPECT_EQ([[actual attributesAtIndex:4 effectiveRange:nullptr] count], 0);
   EXPECT_EQ([mock_client_ getCounter:"attributesForCharacterIndex:lineHeightRectangle:"], 0);
+}
+
+TEST_F(MozcImkInputControllerTest, TransliterationScopePreservesNativeStyles) {
+  commands::Output output;
+  output.set_consumed(true);
+  commands::Preedit* preedit = output.mutable_preedit();
+  // Eight clauses exercise ordinals that used to collide with TSM selected
+  // raw/converted text and block-fill styles. Include a surrogate pair.
+  preedit->set_cursor(6);
+  for (int i = 0; i < 8; ++i) {
+    auto* segment = preedit->add_segment();
+    segment->set_annotation(i == 4 ? commands::Preedit::Segment::HIGHLIGHT
+                                   : commands::Preedit::Segment::UNDERLINE);
+    segment->set_value(i == 0 ? "😀あ" : "い");
+    segment->set_value_length(i == 0 ? 2 : 1);
+  }
+  StyleRecordingInputController *recorder =
+      (StyleRecordingInputController *)controller_;
+  for (bool whole : {true, false}) {
+    recorder.recordedStyles = [NSMutableArray array];
+    output.set_live_conversion(whole);
+    preedit->set_transliteration_scope(
+        whole ? commands::Preedit::TRANSLITERATION_SCOPE_WHOLE
+              : commands::Preedit::TRANSLITERATION_SCOPE_FOCUSED);
+    [controller_ processOutput:&output client:mock_client_];
+    NSAttributedString* actual = [controller_ composedString:nil];
+    ASSERT_EQ([actual length], 10);
+    NSArray<NSDictionary *> *calls = recorder.recordedStyles;
+    // Both modes request native attributes for each UTF-16 clause range.
+    // Whole preview never requests selected converted text, even if the
+    // engine marks a segment HIGHLIGHT. Equal dictionaries may coalesce.
+    ASSERT_EQ([calls count], 10);
+    for (NSUInteger i = 0; i < 8; ++i) {
+      const NSUInteger offset = i == 0 ? 0 : i + 2;
+      const NSUInteger length = i == 0 ? 3 : 1;
+      const bool selected = !whole && i == 4;
+      NSDictionary *call = calls[i + 2];
+      EXPECT_EQ([call[@"style"] integerValue],
+                selected ? kTSMHiliteSelectedConvertedText : kTSMHiliteConvertedText);
+      EXPECT_TRUE(NSEqualRanges([call[@"range"] rangeValue],
+                                NSMakeRange(offset, length)));
+      NSMutableDictionary *expected = [call[@"attributes"] mutableCopy];
+      expected[NSUnderlineStyleAttributeName] =
+          @(selected ? NSUnderlineStyleThick : NSUnderlineStyleSingle);
+      // All native attributes except the requested underline style must
+      // survive unchanged. Adjacent equal dictionaries may legally coalesce.
+      for (NSUInteger j = offset; j < offset + length; ++j) {
+        EXPECT_TRUE([expected isEqualToDictionary:
+            [actual attributesAtIndex:j effectiveRange:nullptr]]);
+      }
+    }
+    EXPECT_TRUE(NSEqualRanges(mock_client_.lastMarkedSelectionRange,
+                              NSMakeRange(whole ? 10 : 7, 0)));
+  }
+  recorder.recordedStyles = nil;
+}
+
+TEST_F(MozcImkInputControllerTest, WholeLivePreviewUsesCollapsedUtf16Selection) {
+  commands::Preedit preedit;
+  preedit.set_transliteration_scope(
+      commands::Preedit::TRANSLITERATION_SCOPE_WHOLE);
+  preedit.set_cursor(1);
+  auto* segment = preedit.add_segment();
+  segment->set_annotation(commands::Preedit::Segment::HIGHLIGHT);
+  segment->set_value("😀あ");
+  segment->set_value_length(2);
+  segment = preedit.add_segment();
+  segment->set_annotation(commands::Preedit::Segment::UNDERLINE);
+  segment->set_value("n");
+  segment->set_value_length(1);
+  segment->set_is_pending_roman(true);
+  StyleRecordingInputController *recorder =
+      (StyleRecordingInputController *)controller_;
+  recorder.recordedStyles = [NSMutableArray array];
+  [controller_ updateComposedString:&preedit liveConversion:true];
+  EXPECT_TRUE(NSEqualRanges(mock_client_.lastMarkedSelectionRange,
+                            NSMakeRange(4, 0)));
+  NSAttributedString* actual = [controller_ composedString:nil];
+  ASSERT_EQ([actual length], 4);
+  ASSERT_EQ([recorder.recordedStyles count], 3);
+  NSDictionary *call = recorder.recordedStyles[2];
+  EXPECT_EQ([call[@"style"] integerValue], kTSMHiliteConvertedText);
+  EXPECT_TRUE(NSEqualRanges([call[@"range"] rangeValue], NSMakeRange(0, 3)));
+  NSMutableDictionary *expected = [call[@"attributes"] mutableCopy];
+  expected[NSUnderlineStyleAttributeName] = @(NSUnderlineStyleSingle);
+  for (NSUInteger j = 0; j < 3; ++j) {
+    EXPECT_TRUE([expected isEqualToDictionary:
+        [actual attributesAtIndex:j effectiveRange:nullptr]]);
+  }
+  EXPECT_EQ([[actual attributesAtIndex:3 effectiveRange:nullptr] count], 0);
+  // Single and multiple ordinary live clauses have the same thin styling.
+  preedit.mutable_segment()->RemoveLast();
+  recorder.recordedStyles = [NSMutableArray array];
+  [controller_ updateComposedString:&preedit liveConversion:true];
+  ASSERT_EQ([recorder.recordedStyles count], 3);
+  actual = [controller_ composedString:nil];
+  ASSERT_EQ([actual length], 3);
+  call = recorder.recordedStyles[2];
+  EXPECT_EQ([call[@"style"] integerValue], kTSMHiliteConvertedText);
+  EXPECT_TRUE(NSEqualRanges([call[@"range"] rangeValue], NSMakeRange(0, 3)));
+  expected = [call[@"attributes"] mutableCopy];
+  expected[NSUnderlineStyleAttributeName] = @(NSUnderlineStyleSingle);
+  for (NSUInteger j = 0; j < [actual length]; ++j) {
+    EXPECT_TRUE([expected isEqualToDictionary:
+        [actual attributesAtIndex:j effectiveRange:nullptr]]);
+  }
+  EXPECT_TRUE(NSEqualRanges(mock_client_.lastMarkedSelectionRange,
+                            NSMakeRange(3, 0)));
+  // Restore pending input to exercise the same text outside whole scope.
+  segment = preedit.add_segment();
+  segment->set_annotation(commands::Preedit::Segment::UNDERLINE);
+  segment->set_value("n");
+  segment->set_value_length(1);
+  segment->set_is_pending_roman(true);
+  // The same text outside whole scope retains the legacy
+  // unspecified-selection behavior.
+  preedit.clear_transliteration_scope();
+  [controller_ updateComposedString:&preedit liveConversion:true];
+  EXPECT_TRUE(NSEqualRanges(mock_client_.lastMarkedSelectionRange,
+                            NSMakeRange(NSNotFound, 0)));
+  // Ordinary conversion continues to use the engine's UTF-16 cursor.
+  preedit.set_transliteration_scope(
+      commands::Preedit::TRANSLITERATION_SCOPE_FOCUSED);
+  [controller_ updateComposedString:&preedit liveConversion:false];
+  EXPECT_TRUE(NSEqualRanges(mock_client_.lastMarkedSelectionRange,
+                            NSMakeRange(2, 0)));
+  recorder.recordedStyles = nil;
+}
+
+TEST_F(MozcImkInputControllerTest, PendingLivePreviewRetainsMozcClauseStyles) {
+  commands::Output output;
+  output.set_consumed(true);
+  output.set_live_conversion(true);
+  output.set_live_conversion_pending(true);
+  commands::Preedit* preedit = output.mutable_preedit();
+  preedit->set_cursor(5);
+  auto* segment = preedit->add_segment();
+  segment->set_annotation(commands::Preedit::Segment::HIGHLIGHT);
+  segment->set_value("😀あ");
+  segment->set_value_length(2);
+  segment->set_is_stable_mozc_clause(true);
+  segment = preedit->add_segment();
+  segment->set_annotation(commands::Preedit::Segment::UNDERLINE);
+  segment->set_value("い");
+  segment->set_value_length(1);
+  segment->set_is_stable_mozc_clause(true);
+  segment = preedit->add_segment();
+  segment->set_annotation(commands::Preedit::Segment::UNDERLINE);
+  segment->set_value("う");
+  segment->set_value_length(1);
+  segment = preedit->add_segment();
+  segment->set_annotation(commands::Preedit::Segment::UNDERLINE);
+  segment->set_value("k");
+  segment->set_value_length(1);
+  segment->set_is_pending_roman(true);
+
+  StyleRecordingInputController* recorder =
+      (StyleRecordingInputController*)controller_;
+  // Pending Mozc and deferred Zenz may share the same retained presentation.
+  for (bool deferred : {false, true}) {
+    output.set_live_conversion_pending(!deferred);
+    output.set_zenz_live_correction_pending(deferred);
+    recorder.recordedStyles = [NSMutableArray array];
+    [controller_ processOutput:&output client:mock_client_];
+    NSAttributedString* actual = [controller_ composedString:nil];
+    ASSERT_EQ([actual length], 6);
+    ASSERT_EQ([recorder.recordedStyles count], 4);
+    for (NSUInteger i = 0; i < 2; ++i) {
+      const NSRange range = i == 0 ? NSMakeRange(0, 3) : NSMakeRange(3, 1);
+      NSDictionary* call = recorder.recordedStyles[i + 2];
+      EXPECT_EQ([call[@"style"] integerValue], kTSMHiliteConvertedText);
+      EXPECT_TRUE(NSEqualRanges([call[@"range"] rangeValue], range));
+      NSMutableDictionary* expected = [call[@"attributes"] mutableCopy];
+      expected[NSUnderlineStyleAttributeName] = @(NSUnderlineStyleSingle);
+      for (NSUInteger j = range.location; j < NSMaxRange(range); ++j) {
+        EXPECT_TRUE([expected isEqualToDictionary:
+            [actual attributesAtIndex:j effectiveRange:nullptr]]);
+      }
+    }
+    for (NSUInteger j = 4; j < 6; ++j) {
+      EXPECT_EQ([[actual attributesAtIndex:j effectiveRange:nullptr] count], 0);
+    }
+    EXPECT_TRUE(NSEqualRanges(mock_client_.lastMarkedSelectionRange,
+                              NSMakeRange(6, 0)));
+  }
+  // A raw-only preview must still use the existing unspecified selection.
+  for (auto& current : *preedit->mutable_segment()) {
+    current.clear_is_stable_mozc_clause();
+  }
+  recorder.recordedStyles = [NSMutableArray array];
+  [controller_ processOutput:&output client:mock_client_];
+  ASSERT_EQ([recorder.recordedStyles count], 2);
+  EXPECT_TRUE(NSEqualRanges(mock_client_.lastMarkedSelectionRange,
+                            NSMakeRange(NSNotFound, 0)));
+  recorder.recordedStyles = nil;
+}
+
+TEST_F(MozcImkInputControllerTest, SingleLiveClausePreservesZenzPresentation) {
+  commands::Output output;
+  output.set_consumed(true);
+  output.set_live_conversion(true);
+  commands::Preedit *preedit = output.mutable_preedit();
+  preedit->set_transliteration_scope(
+      commands::Preedit::TRANSLITERATION_SCOPE_WHOLE);
+  preedit->set_cursor(2);
+  auto *segment = preedit->add_segment();
+  segment->set_annotation(commands::Preedit::Segment::HIGHLIGHT);
+  segment->set_value("😀あ");
+  segment->set_value_length(2);
+  StyleRecordingInputController *recorder =
+      (StyleRecordingInputController *)controller_;
+  // Ordinary preview -> applied Zenz -> ordinary preview again. No style
+  // from a previous output should leak into the next marked text.
+  for (bool zenz_applied : {false, true, false}) {
+    output.set_zenz_live_correction_applied(zenz_applied);
+    recorder.recordedStyles = [NSMutableArray array];
+    [controller_ processOutput:&output client:mock_client_];
+    NSAttributedString *actual = [controller_ composedString:nil];
+    ASSERT_EQ([actual length], 3);
+    EXPECT_TRUE([[actual string] isEqualToString:@"😀あ"]);
+    EXPECT_TRUE(NSEqualRanges(mock_client_.lastMarkedSelectionRange,
+                              NSMakeRange(3, 0)));
+    ASSERT_EQ([recorder.recordedStyles count], zenz_applied ? 2 : 3);
+    NSDictionary *expected = @{};
+    if (!zenz_applied) {
+      NSDictionary *call = recorder.recordedStyles[2];
+      EXPECT_EQ([call[@"style"] integerValue], kTSMHiliteConvertedText);
+      EXPECT_TRUE(NSEqualRanges([call[@"range"] rangeValue], NSMakeRange(0, 3)));
+      NSMutableDictionary *clause = [call[@"attributes"] mutableCopy];
+      clause[NSUnderlineStyleAttributeName] = @(NSUnderlineStyleSingle);
+      expected = clause;
+    }
+    for (NSUInteger j = 0; j < [actual length]; ++j) {
+      EXPECT_TRUE([expected isEqualToDictionary:
+          [actual attributesAtIndex:j effectiveRange:nullptr]]);
+    }
+  }
+  recorder.recordedStyles = nil;
 }
 
 TEST_F(MozcImkInputControllerTest, ProcessOutputAppliesLiveConversionPresentation) {
@@ -951,6 +1465,52 @@ TEST_F(MozcImkInputControllerTest, LiveConversionRecalculatesRendererPosition) {
   EXPECT_TRUE(controller_.rendererCommand.visible());
   EXPECT_EQ(controller_.rendererCommand.preedit_rectangle().left(), 50);
   EXPECT_EQ(controller_.rendererCommand.preedit_rectangle().right(), 51);
+}
+
+TEST_F(MozcImkInputControllerTest, DateDirectionBeforeFirstWindow) {
+  controller_.mode = commands::HIRAGANA;
+  controller_.secureEventInputStateForTest = 0;
+  commands::Preedit preedit;
+  preedit.set_cursor(3);
+  auto *segment = preedit.add_segment();
+  segment->set_annotation(commands::Preedit::Segment::UNDERLINE);
+  segment->set_value("きょう");
+  segment->set_value_length(3);
+  [controller_ updateComposedString:&preedit];
+  mock_client_.expectedAttributes = @{IMKTextOrientationName : @(NO)};
+  commands::Output output;
+  output.set_consumed(true);
+  commands::Context context;
+  EXPECT_CALL(*mock_mozc_client_, SendKeyWithContext(_, _, NotNull()))
+      .WillOnce(DoAll(SaveArg<1>(&context), SetArgPointee<2>(output),
+                      Return(true)));
+  ASSERT_TRUE(SendKeyEvent(kVK_Space, controller_, mock_client_));
+  EXPECT_TRUE(context.vertical_writing());
+  EXPECT_EQ([mock_client_ getCounter:"attributedSubstringFromRange:"], 0);
+}
+
+TEST_F(MozcImkInputControllerTest, DateDirectionOnLiveCallback) {
+  controller_.secureEventInputStateForTest = 0;
+  mock_client_.expectedAttributes = @{IMKTextOrientationName : @(NO)};
+  commands::Output marked;
+  marked.set_consumed(true);
+  auto *preedit = marked.mutable_preedit();
+  preedit->set_cursor(3);
+  auto *segment = preedit->add_segment();
+  segment->set_annotation(commands::Preedit::Segment::UNDERLINE);
+  segment->set_value("きょう");
+  segment->set_value_length(3);
+  marked.mutable_callback()->mutable_session_command()->set_type(
+      commands::SessionCommand::APPLY_LIVE_CONVERSION);
+  commands::Context context;
+  EXPECT_CALL(*mock_mozc_client_,
+              SendCommandWithContext(Type(commands::SessionCommand::APPLY_LIVE_CONVERSION),
+                                     _, NotNull()))
+      .WillOnce(DoAll(SaveArg<1>(&context), Return(false)));
+  [controller_ processOutput:&marked client:mock_client_];
+  EXPECT_TRUE(context.vertical_writing());
+  EXPECT_FALSE(context.has_preceding_text());
+  EXPECT_FALSE(context.has_following_text());
 }
 
 TEST_F(MozcImkInputControllerTest,
@@ -1610,6 +2170,8 @@ TEST_F(MozcImkInputControllerTest,
 
   EXPECT_TRUE(SendKeyEvent(kVK_Tab, controller_, mock_client_));
 
+  EXPECT_FALSE(sendContext.local_lexicon_normal_input());
+  EXPECT_FALSE(sendContext.has_revision());
   ASSERT_TRUE(sendContext.has_input_field_type());
   EXPECT_EQ(sendContext.input_field_type(), commands::Context::PASSWORD);
   EXPECT_FALSE(sendContext.has_preceding_text());
@@ -1733,6 +2295,285 @@ TEST_F(MozcImkInputControllerTest,
   EXPECT_TRUE(context.zenz_preceding_text().empty());
   EXPECT_FALSE(context.has_zenz_following_text());
   EXPECT_EQ([mock_client_ getCounter:"attributedSubstringFromRange:"], 0);
+}
+
+TEST_F(MozcImkInputControllerTest, ZeroReportedLengthWithCaretUsesOnlyLeft) {
+  controller_.mode = commands::HIRAGANA;
+  config::Config config;
+  config.set_use_mitsume_unified_ranking(true);
+  config.set_use_live_conversion(true);
+  config.set_use_zenz_live_correction(true);
+  EXPECT_CALL(*mock_mozc_client_, GetConfig(NotNull()))
+      .WillOnce(DoAll(SetArgPointee<0>(config), Return(true)));
+  [controller_ handleConfig];
+  controller_.useZenzContextAcquisitionForTest = true;
+  [mock_client_ setAttributedString:[[NSAttributedString alloc] initWithString:@"食事の右"]];
+  mock_client_.reportZeroLength = YES;
+  mock_client_.expectedRange = NSMakeRange(3, 0);
+  commands::Output request, output;
+  request.set_zenz_preceding_text_request_length(24);
+  request.set_zenz_following_text_request_length(4);
+  output.set_consumed(true);
+  commands::Context sent;
+  EXPECT_CALL(*mock_mozc_client_, TestSendKeyWithContext(_, _, NotNull()))
+      .WillOnce(DoAll(SetArgPointee<2>(request), Return(true)));
+  EXPECT_CALL(*mock_mozc_client_, SendKeyWithContext(_, _, NotNull()))
+      .WillOnce(DoAll(SaveArg<1>(&sent), SetArgPointee<2>(output), Return(true)));
+  EXPECT_TRUE(SendKeyEvent(kVK_Tab, controller_, mock_client_));
+  // A normal key carries focus identity even without a usable prefix.
+  EXPECT_TRUE(sent.local_lexicon_normal_input());
+  EXPECT_TRUE(sent.has_revision());
+  EXPECT_EQ(sent.has_preceding_text(), mitsume::MacNanoEnabled());
+  if (sent.has_preceding_text()) EXPECT_EQ(sent.preceding_text(), "食事の");
+  EXPECT_EQ(sent.zenz_preceding_text(), "食事の");
+  EXPECT_FALSE(sent.has_zenz_following_text());
+  EXPECT_EQ([mock_client_ getCounter:"attributedSubstringFromRange:"],
+            [mock_client_ getCounter:"attributedSubstringFromRange:0:3"]);
+}
+
+TEST_F(MozcImkInputControllerTest, UnmeasuredLeftIsBoundedAndIndependent) {
+  [mock_client_ setAttributedString:[[NSAttributedString alloc] initWithString:@"0123456789食事の右"]];
+  mock_client_.reportZeroLength = YES;
+  mock_client_.expectedRange = NSMakeRange(13, 0);
+  commands::Context context;
+  EXPECT_TRUE([controller_ fillZenzSurroundingContext:&context client:(id)mock_client_
+                                      precedingLength:3 followingLength:2]);
+  EXPECT_EQ(context.zenz_preceding_text(), "食事の");
+  EXPECT_FALSE(context.has_zenz_following_text());
+  EXPECT_EQ([mock_client_ getCounter:"attributedSubstringFromRange:6:7"], 1);
+  context.Clear();
+  EXPECT_FALSE([controller_ fillZenzSurroundingContext:&context client:(id)mock_client_
+                                       precedingLength:0 followingLength:2]);
+  EXPECT_EQ([mock_client_ getCounter:"attributedSubstringFromRange:"], 1);
+}
+
+TEST_F(MozcImkInputControllerTest, UnmeasuredLeftRejectsInvalidSnapshots) {
+  [mock_client_ setAttributedString:[[NSAttributedString alloc] initWithString:@"食事の右"]];
+  mock_client_.reportZeroLength = YES;
+  auto reject = [&]() {
+    commands::Context context;
+    EXPECT_FALSE([controller_ fillZenzSurroundingContext:&context client:(id)mock_client_
+                                         precedingLength:8 followingLength:2]);
+    EXPECT_FALSE(context.has_zenz_preceding_text());
+    EXPECT_FALSE(context.has_zenz_following_text());
+  };
+  mock_client_.expectedRange = NSMakeRange(3, 1);
+  reject();
+  mock_client_.expectedRange = NSMakeRange(NSNotFound, 0);
+  reject();
+  EXPECT_EQ([mock_client_ getCounter:"attributedSubstringFromRange:"], 0);
+  mock_client_.expectedRange = NSMakeRange(3, 0);
+  mock_client_.truncatePrefix = YES;
+  reject();
+  mock_client_.truncatePrefix = NO;
+  mock_client_.moveAfterRead = YES;
+  reject();
+  mock_client_.moveAfterRead = NO;
+  mock_client_.expectedRange = NSMakeRange(50, 0);
+  reject();
+}
+
+TEST_F(MozcImkInputControllerTest, MitsumePrefixAndLiveRevision) {
+  controller_.mode = commands::HIRAGANA;
+  config::Config config;
+  config.set_use_mitsume_unified_ranking(true);
+  config.set_use_live_conversion(true);
+  config.set_use_zenz_live_correction(false);
+  EXPECT_CALL(*mock_mozc_client_, GetConfig(NotNull()))
+      .WillOnce(DoAll(SetArgPointee<0>(config), Return(true)));
+  [controller_ handleConfig];
+  [mock_client_ setAttributedString:[[NSAttributedString alloc] initWithString:@"食事の"]];
+  mock_client_.expectedRange = NSMakeRange(3, 0);
+
+  commands::Output marked;
+  marked.set_consumed(true);
+  auto *preedit = marked.mutable_preedit();
+  preedit->set_cursor(1);
+  auto *segment = preedit->add_segment();
+  segment->set_annotation(commands::Preedit::Segment::UNDERLINE);
+  segment->set_value("は");
+  segment->set_value_length(1);
+  commands::Context first, next, callback, after;
+  EXPECT_CALL(*mock_mozc_client_, TestSendKeyWithContext(_, _, _)).Times(0);
+  EXPECT_CALL(*mock_mozc_client_, SendKeyWithContext(_, _, NotNull()))
+      .WillOnce(DoAll(SaveArg<1>(&first), SetArgPointee<2>(marked), Return(true)))
+      .WillOnce(DoAll(SaveArg<1>(&next), SetArgPointee<2>(marked), Return(true)))
+      .WillOnce(DoAll(SaveArg<1>(&after), SetArgPointee<2>(marked), Return(true)));
+  EXPECT_TRUE(SendKeyEvent(kVK_Tab, controller_, mock_client_));
+  EXPECT_TRUE(SendKeyEvent(kVK_Space, controller_, mock_client_));
+  EXPECT_EQ(first.preceding_text(), "食事の");
+  EXPECT_TRUE(first.local_lexicon_normal_input());
+  EXPECT_TRUE(next.local_lexicon_normal_input());
+  EXPECT_TRUE(first.has_revision());
+  EXPECT_TRUE(next.has_revision());
+  EXPECT_EQ(next.revision(), first.revision());
+  // Only Mitsume reuses the prefix while marked text is active.
+  EXPECT_EQ(next.has_preceding_text(), mitsume::MacNanoEnabled());
+  if (next.has_preceding_text()) {
+    EXPECT_EQ(next.preceding_text(), first.preceding_text());
+  }
+  EXPECT_EQ([mock_client_ getCounter:"attributedSubstringFromRange:"], 1);
+
+  marked.mutable_callback()->mutable_session_command()->set_type(
+      commands::SessionCommand::APPLY_LIVE_CONVERSION);
+  EXPECT_CALL(*mock_mozc_client_,
+              SendCommandWithContext(Type(commands::SessionCommand::APPLY_LIVE_CONVERSION),
+                                     _, NotNull()))
+      .WillOnce(DoAll(SaveArg<1>(&callback), Return(false)));
+  [controller_ processOutput:&marked client:mock_client_];
+  EXPECT_TRUE(callback.has_revision());
+  EXPECT_FALSE(callback.local_lexicon_normal_input());
+  EXPECT_FALSE(callback.has_following_text());
+  EXPECT_FALSE(callback.has_zenz_following_text());
+  EXPECT_EQ(callback.revision(), first.revision());
+  EXPECT_FALSE(callback.has_preceding_text());
+  EXPECT_FALSE(callback.has_zenz_preceding_text());
+  EXPECT_EQ([mock_client_ getCounter:"attributedSubstringFromRange:"], 1);
+
+  [controller_ deactivateServer:mock_client_];
+  [controller_ activateServer:mock_client_];
+  EXPECT_TRUE(SendKeyEvent(kVK_Tab, controller_, mock_client_));
+  EXPECT_TRUE(after.local_lexicon_normal_input());
+  EXPECT_TRUE(after.has_revision());
+  EXPECT_NE(after.revision(), first.revision());
+  EXPECT_FALSE(after.has_preceding_text());
+}
+
+TEST_F(MozcImkInputControllerTest, MitsumeVerifiedEmptySurroundings) {
+  controller_.mode = commands::HIRAGANA;
+  config::Config config;
+  config.set_use_mitsume_unified_ranking(true);
+  config.set_use_live_conversion(true);
+  config.set_use_zenz_live_correction(true);
+  EXPECT_CALL(*mock_mozc_client_, GetConfig(NotNull()))
+      .WillOnce(DoAll(SetArgPointee<0>(config), Return(true)));
+  [controller_ handleConfig];
+  controller_.useZenzContextAcquisitionForTest = true;
+  controller_.secureEventInputStateForTest = 0;
+  commands::Output request, result;
+  request.set_zenz_preceding_text_request_length(24);
+  request.set_zenz_following_text_request_length(6);
+  result.set_consumed(true);
+  commands::Context empty, selected, start, invalid;
+  EXPECT_CALL(*mock_mozc_client_, TestSendKeyWithContext(_, _, NotNull()))
+      .Times(4)
+      .WillRepeatedly(DoAll(SetArgPointee<2>(request), Return(true)));
+  EXPECT_CALL(*mock_mozc_client_, SendKeyWithContext(_, _, NotNull()))
+      .WillOnce(DoAll(SaveArg<1>(&empty), SetArgPointee<2>(result), Return(true)))
+      .WillOnce(DoAll(SaveArg<1>(&selected), SetArgPointee<2>(result), Return(true)))
+      .WillOnce(DoAll(SaveArg<1>(&start), SetArgPointee<2>(result), Return(true)))
+      .WillOnce(DoAll(SaveArg<1>(&invalid), SetArgPointee<2>(result), Return(true)));
+  [mock_client_ setAttributedString:[[NSAttributedString alloc] initWithString:@""]];
+  mock_client_.expectedRange = NSMakeRange(0, 0);
+  ASSERT_TRUE(SendKeyEvent(kVK_Tab, controller_, mock_client_));
+  EXPECT_EQ(empty.verified_empty_surroundings(), mitsume::MacNanoEnabled());
+  // Normal-input focus identity is independent of Nano and text availability.
+  EXPECT_TRUE(empty.local_lexicon_normal_input());
+  EXPECT_TRUE(empty.has_revision());
+  EXPECT_EQ(empty.has_preceding_text(), mitsume::MacNanoEnabled());
+  EXPECT_TRUE(empty.preceding_text().empty());
+  EXPECT_TRUE(empty.has_zenz_preceding_text());
+  EXPECT_TRUE(empty.zenz_preceding_text().empty());
+  EXPECT_TRUE(empty.has_zenz_following_text());
+  EXPECT_TRUE(empty.zenz_following_text().empty());
+  EXPECT_EQ([mock_client_ getCounter:"attributedSubstringFromRange:"], 0);
+
+  [mock_client_ setAttributedString:[[NSAttributedString alloc] initWithString:@"abc"]];
+  mock_client_.expectedRange = NSMakeRange(0, 3);
+  ASSERT_TRUE(SendKeyEvent(kVK_Tab, controller_, mock_client_));
+  EXPECT_FALSE(selected.verified_empty_surroundings());
+  EXPECT_TRUE(selected.has_zenz_preceding_text());
+  EXPECT_TRUE(selected.has_zenz_following_text());
+  mock_client_.expectedRange = NSMakeRange(0, 0);
+  ASSERT_TRUE(SendKeyEvent(kVK_Tab, controller_, mock_client_));
+  EXPECT_FALSE(start.verified_empty_surroundings());
+  EXPECT_EQ(start.zenz_following_text(), "abc");
+  EXPECT_TRUE(start.local_lexicon_normal_input());
+  EXPECT_TRUE(start.has_revision());
+  EXPECT_EQ(start.revision(), empty.revision());
+  mock_client_.expectedRange = NSMakeRange(NSNotFound, 0);
+  ASSERT_TRUE(SendKeyEvent(kVK_Tab, controller_, mock_client_));
+  EXPECT_FALSE(invalid.verified_empty_surroundings());
+  EXPECT_TRUE(invalid.local_lexicon_normal_input());
+  EXPECT_TRUE(invalid.has_revision());
+  EXPECT_EQ(invalid.revision(), empty.revision());
+  EXPECT_FALSE(invalid.has_preceding_text());
+  EXPECT_FALSE(invalid.has_zenz_preceding_text());
+  EXPECT_FALSE(invalid.has_zenz_following_text());
+}
+
+TEST_F(MozcImkInputControllerTest, MitsumeLongDocumentStartNeedsNoSubstring) {
+  config::Config config;
+  config.set_use_mitsume_unified_ranking(true);
+  config.set_use_zenz_live_correction(false);
+  EXPECT_CALL(*mock_mozc_client_, GetConfig(NotNull()))
+      .WillOnce(DoAll(SetArgPointee<0>(config), Return(true)));
+  [controller_ handleConfig];
+  NSString *text = [@"" stringByPaddingToLength:1001 withString:@"x" startingAtIndex:0];
+  [mock_client_ setAttributedString:[[NSAttributedString alloc] initWithString:text]];
+  commands::Context start, middle, selected;
+  mock_client_.expectedRange = NSMakeRange(0, 0);
+  [controller_ fillSurroundingContext:&start client:(id)mock_client_];
+  EXPECT_EQ(start.has_preceding_text(), mitsume::MacNanoEnabled());
+  EXPECT_TRUE(start.preceding_text().empty());
+  mock_client_.expectedRange = NSMakeRange(1, 0);
+  [controller_ fillSurroundingContext:&middle client:(id)mock_client_];
+  EXPECT_FALSE(middle.has_preceding_text());
+  mock_client_.expectedRange = NSMakeRange(0, 1);
+  [controller_ fillSurroundingContext:&selected client:(id)mock_client_];
+  EXPECT_FALSE(selected.has_preceding_text());
+  EXPECT_EQ([mock_client_ getCounter:"attributedSubstringFromRange:"], 0);
+}
+
+TEST_F(MozcImkInputControllerTest, MitsumeEmptyDocumentAndSecureTransition) {
+  controller_.mode = commands::HIRAGANA;
+  config::Config config;
+  config.set_use_mitsume_unified_ranking(true);
+  config.set_use_live_conversion(false);
+  EXPECT_CALL(*mock_mozc_client_, GetConfig(NotNull()))
+      .WillOnce(DoAll(SetArgPointee<0>(config), Return(true)));
+  [controller_ handleConfig];
+  [mock_client_ setAttributedString:[[NSAttributedString alloc] initWithString:@""]];
+  mock_client_.expectedRange = NSMakeRange(0, 0);
+  commands::Output result;
+  result.set_consumed(true);
+  commands::Context empty, invalid, secure, resumed;
+  EXPECT_CALL(*mock_mozc_client_, SendKeyWithContext(_, _, NotNull()))
+      .WillOnce(DoAll(SaveArg<1>(&empty), SetArgPointee<2>(result), Return(true)))
+      .WillOnce(DoAll(SaveArg<1>(&invalid), SetArgPointee<2>(result), Return(true)))
+      .WillOnce(DoAll(SaveArg<1>(&secure), SetArgPointee<2>(result), Return(true)))
+      .WillOnce(DoAll(SaveArg<1>(&resumed), SetArgPointee<2>(result), Return(true)));
+  EXPECT_TRUE(SendKeyEvent(kVK_Tab, controller_, mock_client_));
+  EXPECT_TRUE(empty.local_lexicon_normal_input());
+  EXPECT_TRUE(empty.has_revision());
+  EXPECT_EQ(empty.has_preceding_text(), mitsume::MacNanoEnabled());
+  EXPECT_TRUE(empty.preceding_text().empty());
+  mock_client_.expectedRange = NSMakeRange(NSNotFound, 0);
+  EXPECT_TRUE(SendKeyEvent(kVK_Tab, controller_, mock_client_));
+  EXPECT_FALSE(invalid.has_preceding_text());
+  EXPECT_TRUE(invalid.local_lexicon_normal_input());
+  EXPECT_TRUE(invalid.has_revision());
+  EXPECT_EQ(invalid.revision(), empty.revision());
+  controller_.secureEventInputStateForTest = 1;
+  const auto reads = [mock_client_ getCounter:"selectedRange"];
+  EXPECT_TRUE(SendKeyEvent(kVK_Tab, controller_, mock_client_));
+  EXPECT_EQ(secure.input_field_type(), commands::Context::PASSWORD);
+  EXPECT_FALSE(secure.verified_empty_surroundings());
+  EXPECT_FALSE(secure.local_lexicon_normal_input());
+  EXPECT_FALSE(secure.has_revision());
+  EXPECT_FALSE(secure.has_following_text());
+  EXPECT_FALSE(secure.has_zenz_preceding_text());
+  EXPECT_FALSE(secure.has_zenz_following_text());
+  EXPECT_FALSE(secure.has_preceding_text());
+  EXPECT_EQ([mock_client_ getCounter:"selectedRange"], reads);
+  mock_client_.expectedRange = NSMakeRange(0, 0);
+  controller_.secureEventInputStateForTest = 0;
+  EXPECT_TRUE(SendKeyEvent(kVK_Tab, controller_, mock_client_));
+  EXPECT_TRUE(resumed.local_lexicon_normal_input());
+  EXPECT_TRUE(resumed.has_revision());
+  EXPECT_NE(empty.revision(), resumed.revision());
+  EXPECT_EQ(resumed.has_preceding_text(), mitsume::MacNanoEnabled());
+  EXPECT_TRUE(resumed.preceding_text().empty());
 }
 
 TEST_F(MozcImkInputControllerTest, fillSurroundingContext) {

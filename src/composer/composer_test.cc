@@ -854,6 +854,44 @@ TEST_F(ComposerTest, InsertCharacterKeyEventWithoutKeyCode) {
   EXPECT_EQ(transliterations[transliteration::HALF_ASCII], kYama);
 }
 
+TEST_F(ComposerTest, InsertCharacterKeyEventWithoutKeyCodeAndModifiers) {
+  table_->AddRule("a", "あ", "");
+
+  // Non-SHIFT modifier without key_code (e.g. TEXT_INPUT + CAPS) must not
+  // read past the end of modifier_keys.
+  {
+    commands::KeyEvent key;
+    key.set_special_key(commands::KeyEvent::TEXT_INPUT);
+    key.add_modifier_keys(commands::KeyEvent::CAPS);
+    composer_->InsertCharacterKeyEvent(key);
+    EXPECT_TRUE(composer_->Empty());
+  }
+
+  // key_string without key_code and with CAPS modifier inserts the string
+  // safely.
+  {
+    commands::KeyEvent key;
+    key.set_key_string(kYama);
+    key.add_modifier_keys(commands::KeyEvent::CAPS);
+    EXPECT_TRUE(composer_->InsertCharacterKeyEvent(key));
+    EXPECT_EQ(composer_->GetStringForPreedit(), kYama);
+  }
+
+  // SHIFT after another modifier reverts input mode to comeback_input_mode_.
+  composer_->Reset();
+  ASSERT_TRUE(InsertKeyWithMode("a", commands::HIRAGANA, composer_.get()));
+  ASSERT_TRUE(InsertKeyWithMode("I", commands::HIRAGANA, composer_.get()));
+  ASSERT_EQ(composer_->GetInputMode(), transliteration::HALF_ASCII);
+
+  {
+    commands::KeyEvent key;
+    key.add_modifier_keys(commands::KeyEvent::CAPS);
+    key.add_modifier_keys(commands::KeyEvent::SHIFT);
+    EXPECT_TRUE(composer_->InsertCharacterKeyEvent(key));
+    EXPECT_EQ(composer_->GetInputMode(), transliteration::HIRAGANA);
+  }
+}
+
 TEST_F(ComposerTest, InsertCharacterKeyEventWithAsIs) {
   commands::KeyEvent key;
   table_->AddRule("a", "あ", "");
@@ -1350,6 +1388,48 @@ TEST_F(ComposerTest, ShiftKeyOperationForKatakana) {
   // EXPECT_EQ(composer_->GetStringForPreedit(), "カタカな");
 
   EXPECT_EQ(composer_->GetStringForPreedit(), "カＴあｋアな");
+}
+
+// The borrowing API must still observe mutable aliases, while the snapshot
+// API must keep the old rules alive across copies and config replacement.
+TEST_F(ComposerTest, EnglishIndexSnapshotLifecycle) {
+  Config config;
+  config.set_preedit_method(Config::ROMAN);
+  config.set_auto_switch_composition_mode(false);
+  config.set_enable_english_input_exceptions(true);
+  config.set_shift_key_mode_switch(Config::OFF);
+  auto* entry = config.add_english_input_exceptions();
+  entry->set_input("github");
+  entry->set_preferred("GitHub");
+  entry->set_behavior(Config::EnglishInputException::AUTO_ASCII);
+  auto mutable_config = std::make_shared<Config>(config);
+  Request request;
+  auto table = std::make_shared<Table>();
+  ASSERT_TRUE(table->InitializeWithRequestAndConfig(request, config));
+  Composer snapshot(table, request, config);
+  Composer copy = snapshot;
+  Composer borrowing(table, std::make_shared<const Request>(request),
+                     mutable_config);
+  auto type = [](Composer* c) {
+    c->Reset();
+    for (char ch : std::string("korehagithubdesu")) {
+      EXPECT_TRUE(InsertKey(std::string(1, ch), c));
+    }
+    return c->GetStringForPreedit();
+  };
+  EXPECT_EQ(type(&snapshot), "これはgithubです");
+  EXPECT_EQ(type(&borrowing), "これはgithubです");
+  mutable_config->mutable_english_input_exceptions(0)->set_enabled(false);
+  EXPECT_NE(type(&borrowing), "これはgithubです");
+  snapshot.SetConfigSnapshot(std::make_shared<const Config>(*mutable_config));
+  EXPECT_EQ(type(&snapshot), type(&borrowing));
+  EXPECT_EQ(type(&copy), "これはgithubです");
+  snapshot = copy;
+  EXPECT_EQ(type(&snapshot), "これはgithubです");
+  snapshot.SetConfig(mutable_config);
+  EXPECT_EQ(type(&snapshot), type(&borrowing));
+  mutable_config->mutable_english_input_exceptions(0)->set_enabled(true);
+  EXPECT_EQ(type(&snapshot), "これはgithubです");
 }
 
 TEST_F(ComposerTest, AutoSwitchCompositionModeEnabled) {

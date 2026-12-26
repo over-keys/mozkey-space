@@ -1,8 +1,14 @@
 // Copyright 2026 Mozkey contributors.
 #include "dictionary/external_dictionary_manager.h"
+#include "dictionary/local_lexicon_file.h"
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#if defined(__linux__)
+#include <filesystem>
+#include <system_error>
+#endif
 #include <memory>
 #include <string>
 #include <thread>
@@ -12,6 +18,13 @@
 #include "base/file/temp_dir.h"
 #include "testing/gunit.h"
 #include "testing/mozctest.h"
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace mozc::dictionary {
 namespace {
@@ -26,8 +39,213 @@ class ExternalDictionaryManagerTest : public ::testing::Test {
     ASSERT_TRUE(FileUtil::SetContents(path, data).ok());
   }
 
+  static bool AwaitValue(const ExternalDictionaryManager& manager,
+                         const std::string& expected) {
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (manager.LookupExact("777") ==
+          std::vector<std::string>{expected}) return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return false;
+  }
+
   TempDirectory directory_ = testing::MakeTempDirectoryOrDie();
 };
+
+#ifdef _WIN32
+TEST_F(ExternalDictionaryManagerTest, WindowsReaderPrivilegeBoundary) {
+  TOKEN_ELEVATION elevation{};
+  DWORD size = 0;
+  HANDLE token = nullptr;
+  ASSERT_TRUE(::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &token));
+  const BOOL ok = ::GetTokenInformation(token, TokenElevation, &elevation,
+                                        sizeof(elevation), &size);
+  ::CloseHandle(token);
+  ASSERT_TRUE(ok);
+  ASSERT_EQ(size, sizeof(elevation));
+  const bool elevated = elevation.TokenIsElevated != 0;
+  const auto path = File("lexicon-guard.tsv");
+  Write(path, "test\tvalue\n");
+  const auto probe = ReadDictionaryFile(
+      path, nullptr, DictionaryFileUse::kCandidateProbe);
+  const auto candidate =
+      ReadDictionaryFile(path, nullptr, DictionaryFileUse::kCandidate);
+  const auto local = ReadLocalLexicon(
+      FileUtil::NormalizeDirectorySeparator(directory_.path()), "guard", nullptr);
+  std::fprintf(stderr, "DICTIONARY_GUARD elevated=%d probe=%d candidate=%d local=%d\n",
+               elevated, static_cast<int>(probe.state),
+               static_cast<int>(candidate.state), static_cast<int>(local.state));
+  // This flag checks the CI execution context only. The reader never sees it.
+  char expected[8] = {};
+  const DWORD length = ::GetEnvironmentVariableA(
+      "MOZC_EXPECT_ELEVATED", expected, sizeof(expected));
+  if (length != 0) {
+    ASSERT_EQ(length, 1u);
+    EXPECT_STREQ(expected, elevated ? "1" : "0");
+  }
+  using F = LocalLexiconFile;
+  EXPECT_EQ(probe.state, elevated ? F::kRevoked : F::kUnchanged);
+  EXPECT_EQ(candidate.state, elevated ? F::kRevoked : F::kRead);
+  EXPECT_EQ(local.state, elevated ? F::kRevoked : F::kRead);
+  EXPECT_TRUE(probe.bytes.empty());
+  if (elevated) {
+    EXPECT_TRUE(candidate.bytes.empty());
+    EXPECT_TRUE(local.bytes.empty());
+  } else {
+    EXPECT_EQ(candidate.bytes, "test\tvalue\n");
+    EXPECT_EQ(local.bytes, candidate.bytes);
+  }
+}
+#endif
+
+#if defined(_WIN32) || defined(__APPLE__)
+TEST_F(ExternalDictionaryManagerTest, Phase17CandidateLocalOnly) {
+  using FileState = LocalLexiconFile;
+  const auto path = File("local.tsv");
+  Write(path, "はし\t橋\n");
+  const auto probe = ReadDictionaryFile(path, nullptr, DictionaryFileUse::kCandidateProbe);
+  ASSERT_EQ(probe.state, FileState::kUnchanged);
+  EXPECT_TRUE(probe.bytes.empty());
+  const auto loaded = ReadDictionaryFile(path, nullptr, DictionaryFileUse::kCandidate);
+  ASSERT_EQ(loaded.state, FileState::kRead);
+  EXPECT_EQ(loaded.stamp, probe.stamp);
+  EXPECT_EQ(loaded.bytes, "はし\t橋\n");
+  EXPECT_EQ(ReadDictionaryFile(path, &loaded.stamp, DictionaryFileUse::kCandidate).state,
+            FileState::kUnchanged);
+  for (const auto* blocked : {"relative.tsv", "file://invalid/x", "//invalid/x"}) {
+    EXPECT_EQ(ReadDictionaryFile(blocked, nullptr, DictionaryFileUse::kCandidateProbe).state,
+              FileState::kRevoked);
+  }
+}
+#endif
+
+TEST_F(ExternalDictionaryManagerTest, Phase16BoundedRead) {
+  const auto file = File("limit.tsv");
+  using Manager = ExternalDictionaryManager;
+  Manager manager(std::chrono::seconds(3), false);
+  Write(file, "はし\t橋\n");
+  manager.SetPath(file);
+  ASSERT_TRUE(manager.PollOnceForTesting().ok());
+  Write(file, std::string(16 * 1024 * 1024 + 1, 'x'));
+  EXPECT_FALSE(manager.PollOnceForTesting().ok());
+  auto rows = manager.GetSourceReports({{file, false}});
+  ASSERT_EQ(rows.size(), 1);
+  EXPECT_EQ(rows[0].problem, Manager::Problem::kLimit);
+  EXPECT_EQ(manager.LookupExact("はし"), std::vector<std::string>{"橋"});
+  Write(file, "はし\t箸\n");
+  ASSERT_TRUE(manager.PollOnceForTesting().ok());
+  EXPECT_EQ(manager.LookupExact("はし"), std::vector<std::string>{"箸"});
+}
+
+TEST_F(ExternalDictionaryManagerTest, Phase14AutoCodecs) {
+  const auto file = File("codec.tsv");
+  using Manager = ExternalDictionaryManager;
+  Manager manager(std::chrono::seconds(3), false);
+  const std::vector<Manager::SourceSpec> sources = {{file, false, "auto"}};
+  manager.SetSources(sources);
+  const auto check = [&](const std::string& bytes, const std::string& code) {
+    Write(file, bytes);
+    ASSERT_TRUE(manager.PollOnceForTesting().ok());
+    auto result = manager.GetSourceReports(sources);
+    ASSERT_EQ(result.size(), 1);
+    EXPECT_TRUE(result.front().loaded);
+    EXPECT_EQ(result.front().charset, code);
+    EXPECT_EQ(result.front().count, 1);
+    EXPECT_EQ(manager.LookupExact("はし"), std::vector<std::string>{"橋"});
+  };
+  check("はし\t橋\nはし\t橋", "utf8");
+  check("\x82\xcd\x82\xb5\x09\x8b\xb4", "sjis");
+  check(std::string("\xff\xfe\x6f\x30\x57\x30\x09\x00\x4b\x6a", 10), "utf16");
+  check(std::string("\xfe\xff\x30\x6f\x30\x57\x00\x09\x6a\x4b", 10), "utf16");
+}
+
+TEST_F(ExternalDictionaryManagerTest, Phase14StrictAndReselect) {
+  const auto file = File("legacy.tsv");
+  using Manager = ExternalDictionaryManager;
+  Manager manager(std::chrono::seconds(3), false);
+  Write(file, "\x82\xcd\x82\xb5\x09\x8b\xb4");
+  manager.SetPath(file);
+  EXPECT_FALSE(manager.PollOnceForTesting().ok());
+  auto rows = manager.GetSourceReports({{file, false}});
+  ASSERT_EQ(rows.size(), 1);
+  EXPECT_EQ(rows[0].problem, Manager::Problem::kEncoding);
+  EXPECT_FALSE(rows[0].loaded);
+  manager.SetSources({{file, false, "sjis"}});
+  ASSERT_TRUE(manager.PollOnceForTesting().ok());
+  EXPECT_EQ(manager.LookupExact("はし"), std::vector<std::string>{"橋"});
+  manager.SetPath(file);
+  EXPECT_TRUE(manager.LookupExact("はし").empty());
+  EXPECT_FALSE(manager.PollOnceForTesting().ok());
+  EXPECT_TRUE(manager.GetSourceReports({{file, false, "sjis"}}).empty());
+}
+
+TEST_F(ExternalDictionaryManagerTest, Phase14RecoverSource) {
+  const auto file = File("recover.tsv");
+  const auto other = File("other.tsv");
+  using Manager = ExternalDictionaryManager;
+  Manager manager(std::chrono::seconds(3), false);
+  const std::vector<Manager::SourceSpec> sources = {{file, true, "auto"}, {other, false}};
+  manager.SetSources(sources);
+  const std::string original = "abc0\tA\nabc0\tA\nabc0\tB\n";
+  Write(file, original);
+  Write(other, "abc0\tC");
+  ASSERT_TRUE(manager.PollOnceForTesting().ok());
+  Write(file, "# line\nabc0\tD\ninvalid");
+  EXPECT_FALSE(manager.PollOnceForTesting().ok());
+  auto rows = manager.GetSourceReports(sources);
+  ASSERT_EQ(rows.size(), 2);
+  EXPECT_EQ(rows[0].problem, Manager::Problem::kFormat);
+  EXPECT_EQ(rows[0].line, 3);
+  EXPECT_EQ(rows[0].count, 2);
+  EXPECT_TRUE(rows[0].loaded);
+  EXPECT_EQ(rows[1].problem, Manager::Problem::kNone);
+  EXPECT_EQ(rows[1].count, 1);
+  EXPECT_EQ(manager.GetSnapshot()->LookupPrefix("abc"), (std::vector<std::string>{"A", "B"}));
+  Write(file, original);
+  ASSERT_TRUE(manager.PollOnceForTesting().ok());
+  rows = manager.GetSourceReports(sources);
+  ASSERT_EQ(rows.size(), 2);
+  EXPECT_EQ(rows[0].problem, Manager::Problem::kNone);
+  EXPECT_EQ(rows[0].line, 0);
+  EXPECT_TRUE(manager.GetSourceReports({sources[1], sources[0]}).empty());
+}
+
+TEST_F(ExternalDictionaryManagerTest, Phase14Utf16AndBadPair) {
+  const auto file = File("wide.tsv");
+  using Manager = ExternalDictionaryManager;
+  Manager manager(std::chrono::seconds(3), false);
+  manager.SetSources({{file, false, "utf16"}});
+  Write(file, std::string("a\0\t\0b\0", 6));
+  ASSERT_TRUE(manager.PollOnceForTesting().ok());
+  Write(file, std::string("a\0\t\0\x00\xd8", 6));
+  EXPECT_FALSE(manager.PollOnceForTesting().ok());
+  auto rows = manager.GetSourceReports({{file, false, "utf16"}});
+  ASSERT_EQ(rows.size(), 1);
+  EXPECT_EQ(rows[0].problem, Manager::Problem::kEncoding);
+  EXPECT_TRUE(rows[0].loaded);
+  EXPECT_EQ(manager.LookupExact("a"), std::vector<std::string>{"b"});
+}
+
+TEST_F(ExternalDictionaryManagerTest, Phase14FileErrorAndEmpty) {
+  const auto file = File("empty.tsv");
+  using Manager = ExternalDictionaryManager;
+  Manager manager(std::chrono::seconds(3), false);
+  manager.SetSources({{file, false, "sjis"}});
+  EXPECT_FALSE(manager.PollOnceForTesting().ok());
+  auto rows = manager.GetSourceReports({{file, false, "sjis"}});
+  ASSERT_EQ(rows.size(), 1);
+  EXPECT_EQ(rows[0].problem, Manager::Problem::kFile);
+  EXPECT_FALSE(rows[0].loaded);
+  Write(file, "");
+  EXPECT_TRUE(manager.PollOnceForTesting().ok());
+  rows = manager.GetSourceReports({{file, false, "sjis"}});
+  ASSERT_EQ(rows.size(), 1);
+  EXPECT_TRUE(rows[0].loaded);
+  EXPECT_EQ(rows[0].count, 0);
+  EXPECT_EQ(rows[0].problem, Manager::Problem::kNone);
+}
 
 TEST_F(ExternalDictionaryManagerTest, DisabledByDefaultAndPathSwitchClears) {
   ExternalDictionaryManager manager(std::chrono::seconds(3), false);
@@ -197,24 +415,38 @@ TEST_F(ExternalDictionaryManagerTest, WorkerPicksUpChangesWithoutRestart) {
   ExternalDictionaryManager manager(std::chrono::milliseconds(20));
   manager.SetPath(path);
 
-  const auto await_value = [&](const std::string& expected) {
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::seconds(3);
-    while (std::chrono::steady_clock::now() < deadline) {
-      if (manager.LookupExact("777") ==
-          std::vector<std::string>{expected}) return true;
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    return false;
-  };
-
-  ASSERT_TRUE(await_value("Before"));
+  ASSERT_TRUE(AwaitValue(manager, "Before"));
   const std::string next = File("hot.next.tsv");
   Write(next, "777\tAfter\n");
   ASSERT_TRUE(FileUtil::AtomicRename(next, path).ok());
-  EXPECT_TRUE(await_value("After"));
+  EXPECT_TRUE(AwaitValue(manager, "After"));
   manager.Stop();
 }
+
+#if defined(__linux__)
+TEST_F(ExternalDictionaryManagerTest, WorkerReloadsSameMtimeAndSizeReplacement) {
+  namespace fs = std::filesystem;
+  const auto path = File("same.tsv");
+  const auto next = File("same.next.tsv");
+  Write(path, "777\tBefore\n");
+  ExternalDictionaryManager manager(std::chrono::milliseconds(20));
+  manager.SetPath(path);
+  ASSERT_TRUE(AwaitValue(manager, "Before"));
+
+  // Keep both files alive until rename so the replacement has a distinct inode.
+  Write(next, "777\tAfter!\n");
+  std::error_code ec;
+  const auto original = fs::last_write_time(path, ec);
+  ASSERT_FALSE(ec);
+  fs::last_write_time(next, original, ec);
+  ASSERT_FALSE(ec);
+  ASSERT_TRUE(FileUtil::AtomicRename(next, path).ok());
+  const auto replaced = fs::last_write_time(path, ec);
+  ASSERT_FALSE(ec);
+  ASSERT_EQ(original, replaced);
+  EXPECT_TRUE(AwaitValue(manager, "After!"));
+}
+#endif
 
 TEST_F(ExternalDictionaryManagerTest, LookupIsSafeDuringRepeatedSwaps) {
   const std::string path = File("concurrent.tsv");
@@ -351,6 +583,46 @@ TEST_F(ExternalDictionaryManagerTest, PrefixDoesNotExposeExactOnlyPairs) {
             (std::vector<std::string>{"ExactOnly", "Shared"}));
   manager.SetPaths({a, b});
   EXPECT_TRUE(manager.GetSnapshot()->LookupPrefix("abc").empty());
+}
+
+TEST_F(ExternalDictionaryManagerTest, DualPrefixSharesLimitsAndExactExclusion) {
+  const std::string path = File("dual.tsv");
+  std::string contents = "abc\tRawExact\nあbc\tReadingExact\n"
+                         "あbc0\tRawExact\nabc0\tReadingExact\n";
+  for (int i = 0; i < 8; ++i) {
+    contents += "あbc" + std::to_string(10 + i) + "\tR" +
+                std::to_string(i) + "\n";
+    contents += "abc" + std::to_string(10 + i) + "\tA" +
+                std::to_string(i) + "\n";
+  }
+  Write(path, contents);
+  ExternalDictionaryManager manager(std::chrono::seconds(3), false);
+  manager.SetSources({{path, true}});
+  ASSERT_TRUE(manager.PollOnceForTesting().ok());
+  const auto snapshot = manager.GetSnapshot();
+  EXPECT_EQ(snapshot->LookupPrefix("あbc", "abc"),
+            (std::vector<std::string>{"R0", "R1", "R2", "R3", "R4",
+                                      "R5", "R6", "R7", "A0", "A1"}));
+  EXPECT_EQ(snapshot->LookupPrefix("abc", "abc"),
+            snapshot->LookupPrefix("abc"));
+}
+
+TEST_F(ExternalDictionaryManagerTest, DualPrefixSharesVisitBudget) {
+  const std::string path = File("dual_budget.tsv");
+  std::string contents;
+  for (int i = 1000; i < 1256; ++i) {
+    contents += "あbc" + std::to_string(i) + "\tSame\n";
+  }
+  contents += "abc0\tBeyondSharedBudget\n";
+  Write(path, contents);
+  ExternalDictionaryManager manager(std::chrono::seconds(3), false);
+  manager.SetSources({{path, true}});
+  ASSERT_TRUE(manager.PollOnceForTesting().ok());
+  const auto snapshot = manager.GetSnapshot();
+  EXPECT_EQ(snapshot->LookupPrefix("あbc", "abc"),
+            std::vector<std::string>{"Same"});
+  EXPECT_EQ(snapshot->LookupPrefix("abc"),
+            std::vector<std::string>{"BeyondSharedBudget"});
 }
 
 TEST_F(ExternalDictionaryManagerTest, PrefixOrderingAndResultLimit) {

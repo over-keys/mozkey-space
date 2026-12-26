@@ -41,6 +41,7 @@
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
@@ -50,6 +51,7 @@
 #include "base/util.h"
 #include "base/version.h"
 #include "composer/composer.h"
+#include "composer/key_display.h"
 #include "converter/attribute.h"
 #include "converter/candidate.h"
 #include "converter/segments.h"
@@ -229,8 +231,7 @@ void FillCandidateWindow(const Segment& segment,
   candidate_window_proto->set_page_size(candidate_list.page_size());
   candidate_window_proto->set_position(position);
 
-  auto [c_begin, c_end] =
-      candidate_list.GetPageRange(candidate_list.focused_index());
+  const auto [c_begin, c_end] = candidate_list.GetVisibleRange();
 
   // Store candidates.
   for (size_t i = c_begin; i < c_end; ++i) {
@@ -293,7 +294,7 @@ void FillRemovedCandidates(const Segment& segment,
 
 bool ShouldShowUsages(const Segment& segment, const CandidateList& cand_list) {
   // Check if the shown candidate have the usage data.
-  for (const Candidate& candidate_ptr : cand_list.focused_page()) {
+  for (const Candidate& candidate_ptr : cand_list.visible_candidates()) {
     if (candidate_ptr.HasSubcandidateList()) {
       continue;
     }
@@ -319,7 +320,7 @@ void FillUsages(const Segment& segment, const CandidateList& cand_list,
   using IndexInfoPair = std::pair<int32_t, commands::Information*>;
   absl::flat_hash_map<int32_t, IndexInfoPair> usageid_information_map;
   // Store usages.
-  for (const Candidate& candidate_ptr : cand_list.focused_page()) {
+  for (const Candidate& candidate_ptr : cand_list.visible_candidates()) {
     if (candidate_ptr.HasSubcandidateList()) {
       continue;
     }
@@ -383,7 +384,7 @@ void FillSubLabel(commands::Footer* footer) {
 }
 
 bool FillFooter(const commands::Category category,
-                commands::CandidateWindow* candidate_window) {
+                commands::CandidateWindow* candidate_window, bool fixed_pages) {
   if (category != commands::SUGGESTION && category != commands::PREDICTION &&
       category != commands::CONVERSION) {
     return false;
@@ -391,6 +392,7 @@ bool FillFooter(const commands::Category category,
 
   bool show_build_number = true;
   commands::Footer* footer = candidate_window->mutable_footer();
+  footer->clear_page_guide();
   if (category == commands::SUGGESTION) {
     // TODO(komatsu): Enable to localized the message.
     constexpr absl::string_view kLabel = "Tabキーで選択";
@@ -399,12 +401,17 @@ bool FillFooter(const commands::Category category,
   } else {
     // category is commands::PREDICTION or commands::CONVERSION.
     footer->set_index_visible(true);
-    // Mozkey keeps the footer compact. The candidate index remains visible,
-    // but the legacy product-logo area is intentionally omitted.
+    const uint32_t page_size = candidate_window->page_size();
+    if (fixed_pages && page_size > 0 && candidate_window->has_focused_index() &&
+        candidate_window->focused_index() < candidate_window->size()) {
+      // Use the full page capacity even when the final page is incomplete.
+      footer->set_page_guide(absl::StrCat(
+          1 + candidate_window->focused_index() / page_size, "/",
+          1 + (candidate_window->size() - 1) / page_size));
+    }
     footer->set_logo_visible(false);
 
-    // If the selected candidate is a user prediction history, tell the user
-    // that it can be removed by Ctrl-Delete.
+    // Session replaces this fallback with the active keymap's binding.
     if (candidate_window->has_focused_index()) {
       for (size_t i = 0; i < candidate_window->candidate_size(); ++i) {
         const commands::CandidateWindow::Candidate& cand =
@@ -412,31 +419,10 @@ bool FillFooter(const commands::Category category,
         if (cand.index() != candidate_window->focused_index()) {
           continue;
         }
-        if (cand.has_annotation() && cand.annotation().deletable()) {
-          // TODO(noriyukit): Change the message depending on user's keymap.
-          const absl::string_view kDeleteInstruction = []() {
-            if constexpr (port::IsAppleBase()) {
-              return "control+fn+deleteで履歴削除";
-            } else if constexpr (port::IsChromeos()) {
-              return "ctrl+search+backspaceで履歴削除";
-            } else {
-              return "Ctrl+Delで履歴削除";
-            }
-          }();
-          footer->set_label(kDeleteInstruction);
-          show_build_number = false;
-        } else if (cand.has_annotation() &&
-                   cand.annotation().suppressible()) {
-          const absl::string_view kSuppressInstruction = []() {
-            if constexpr (port::IsAppleBase()) {
-              return "control+fn+deleteで候補非表示";
-            } else if constexpr (port::IsChromeos()) {
-              return "ctrl+search+backspaceで候補非表示";
-            } else {
-              return "Ctrl+Delで候補非表示";
-            }
-          }();
-          footer->set_label(kSuppressInstruction);
+        if (cand.has_annotation() &&
+            (cand.annotation().deletable() || cand.annotation().suppressible())) {
+          footer->set_label(key_display::DefaultCandidateActionLabel(
+              cand.annotation().deletable()));
           show_build_number = false;
         }
         break;
@@ -489,7 +475,9 @@ bool AddSegment(const absl::string_view key, const absl::string_view value,
 
 void FillPreedit(const composer::Composer& composer,
                  commands::Preedit* preedit) {
-  const std::string output = composer.GetStringForPreedit();
+  size_t cursor = composer.GetCursor();
+  const std::string output = composer.PreferredEnglishSurface(
+      composer.GetStringForPreedit(), &cursor);
 
   constexpr uint32_t kBaseType = PREEDIT;
   const size_t output_length = Util::CharsLen(output);
@@ -511,7 +499,7 @@ void FillPreedit(const composer::Composer& composer,
           ->set_is_pending_roman(true);
     }
   }
-  preedit->set_cursor(static_cast<uint32_t>(composer.GetCursor()));
+  preedit->set_cursor(static_cast<uint32_t>(cursor));
   preedit->set_is_toggleable(composer.IsToggleable());
 }
 

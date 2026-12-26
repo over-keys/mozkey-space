@@ -32,6 +32,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -65,6 +66,22 @@ struct ExternalConversionSegment {
   bool boundary_resized = false;
 };
 
+// Request-local access to the lattice of a successful normal conversion.
+// Only the foreground owner may use it, while the converter is alive. The
+// scorer never receives this object, the request, or pointers into Mozc.
+class ConversionAlternatives {
+ public:
+  virtual ~ConversionAlternatives() = default;
+  virtual bool MatchedLocalLexicon() const { return false; }
+  virtual void Enumerate(Segment& paths) const = 0;
+  virtual bool MayResize(const ConversionRequest& request,
+                         const Segments& preview) const = 0;
+  // On entry, the requested conversion segments have fixed boundaries.
+  // On success they contain postprocessed FREE candidates at those boundaries.
+  virtual bool Restore(const ConversionRequest& request,
+                       Segments& segments) = 0;
+};
+
 class ConverterInterface {
  public:
   ConverterInterface(const ConverterInterface&) = delete;
@@ -77,6 +94,34 @@ class ConverterInterface {
   [[nodiscard]]
   virtual bool StartConversion(const ConversionRequest& request,
                                Segments* segments) const = 0;
+
+  virtual bool IsSuppressedPair(absl::string_view, absl::string_view) const {
+    return false;
+  }
+  // Only foreground entry points can issue a scope. Internal conversions
+  // do not consult a global toggle or the permanent dictionary list.
+  virtual std::shared_ptr<const LocalLexiconScope> CaptureLocalScope(
+      const ConversionRequest&) const { return nullptr; }
+  virtual bool LocalScopeCurrent(const LocalLexiconScope&,
+                                 const config::Config&) const { return false; }
+
+  // Foreground conversion only. Nested conversions and predictors keep
+  // calling StartConversion. Other implementations retain existing behavior.
+  // Nonzero offset re-evaluates an explicit width change on a draft.
+  // Success means the draft was adopted. matched records actual node hits.
+  [[nodiscard]] virtual bool TryStartLocalConversion(
+      const ConversionRequest& request, Segments* segments,
+      bool* matched = nullptr, size_t segment_index = 0,
+      int resize_offset = 0) const {
+    return false;
+  }
+
+  // Optional capability. A null result leaves the caller on the normal
+  // conversion path, with no speculative state to publish.
+  virtual std::unique_ptr<ConversionAlternatives> StartConversionWithAlternatives(
+      const ConversionRequest& request, Segments* segments) const {
+    return nullptr;
+  }
 
   // Start reverse conversion with key.
   [[nodiscard]]

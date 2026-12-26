@@ -30,6 +30,10 @@
 // Qt component of configure dialog for Mozc
 #include "gui/config_dialog/config_dialog.h"
 
+#if defined(_WIN32) || defined(__APPLE__)
+#include "gui/config_dialog/typing_sound_settings.h"
+#endif  // _WIN32 || __APPLE__
+
 #include <QAbstractItemView>
 #include <QAction>
 #include <QInputDialog>
@@ -39,6 +43,7 @@
 #include <QAbstractSpinBox>
 #include <QByteArray>
 #include <QComboBox>
+#include <QStandardItemModel>
 #include <QCoreApplication>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -49,6 +54,7 @@
 #include <QJsonParseError>
 #include <QSaveFile>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFontDatabase>
 #include <QFont>
 #include <QCheckBox>
@@ -71,6 +77,8 @@
 #include <QFontMetrics>
 #include <QLineEdit>
 #include <QMenu>
+#include <QIcon>
+#include <QPixmap>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QResizeEvent>
@@ -115,16 +123,27 @@
 #include "base/config_file_stream.h"
 #include "base/hash.h"
 #include "client/client.h"
-#include "composer/english_input_exceptions.h"
+#include "gui/config_dialog/english_dictionary_config.h"
 #include "config/config_handler.h"
+#include "config/local_lexicon_config.h"
 #include "config/external_dictionary_config.h"
 #include "config/roman_table_presets.h"
 #include "gui/base/util.h"
 #include "gui/base/external_dictionary_settings_dialog.h"
+#include "composer/key_display.h"
+#include "gui/config_dialog/keybinding_label.h"
 #include "gui/config_dialog/keymap_editor.h"
 #include "gui/config_dialog/roman_table_editor.h"
 #include "protocol/config.pb.h"
+#if defined(_WIN32) || defined(__APPLE__)
+#include "base/coordinates.h"
+#include "renderer/candidate_appearance_metrics.h"
+#include "renderer/candidate_selection_layout.h"
+#include "renderer/candidate_window_chrome_layout.h"
+#include "renderer/table_layout.h"
+#endif  // _WIN32 || __APPLE__
 #include "renderer/conversion_status_indicator.h"
+#include "renderer/candidate_color_presets.h"
 #include "renderer/renderer_color_theme.h"
 #include "renderer/renderer_style_handler.h"
 #include "session/keymap.h"
@@ -150,6 +169,7 @@
 #include <TargetConditionals.h>
 
 #include "base/mac/mac_util.h"
+#include "mitsume/mac_runtime.h"
 #endif  // __APPLE__
 
 namespace {
@@ -332,6 +352,24 @@ ConfigDialog::ConfigDialog()
       initial_windows_ime_icon_style_(
           static_cast<int>(config::Config::WINDOWS_IME_ICON_DEFAULT)) {
   setupUi(this);
+#ifdef __APPLE__
+  // Only the first occurrence denotes a physical key. In the second
+  // sentence of the tooltip "Backspace" is a command name.
+  const auto localize_backspace = [](QString text) {
+    const QString key = QStringLiteral("Backspace");
+    const auto pos = text.indexOf(key);
+    if (pos >= 0) {
+      text.replace(pos, key.size(), KeyBindingLabel("Backspace"));
+    }
+    return text;
+  };
+  liveBackspaceReadingCheckBox->setText(
+      localize_backspace(liveBackspaceReadingCheckBox->text()));
+  liveBackspaceReadingCheckBox->setToolTip(
+      localize_backspace(liveBackspaceReadingCheckBox->toolTip()));
+  deleteLearningOnCommitUndoCheckBox->setToolTip(
+      localize_backspace(deleteLearningOnCommitUndoCheckBox->toolTip()));
+#endif  // __APPLE__
 
   // Both scrollable tabs must preserve the native tab-page background and
   // avoid stylesheets that can affect checkbox and separator rendering.
@@ -438,7 +476,6 @@ ConfigDialog::ConfigDialog()
   pendingRomanDimnessSpinBox->setSingleStep(1);
   pendingRomanDimnessSpinBox->setSuffix(QString::fromUtf8(" %"));
 
-  liveConversionDelaySpinBox->setRange(0, 1000);
   liveConversionDelaySpinBox->setSingleStep(1);
   liveConversionDelaySpinBox->setSuffix(QString::fromUtf8(" ms"));
   liveConversionDelaySpinBox->setSpecialValueText(QString::fromUtf8("即時"));
@@ -523,6 +560,16 @@ ConfigDialog::ConfigDialog()
   selectionShortcutModeComboBox->addItem(tr("No shortcut"));
   selectionShortcutModeComboBox->addItem(tr("1 -- 9"));
   selectionShortcutModeComboBox->addItem(tr("A -- L"));
+  commitOnShortcutLabel->setToolTip(commitOnShortcutComboBox->toolTip());
+  const auto update_shortcut_controls = [this](int index) {
+    const bool enabled = index > config::Config::NO_SHORTCUT;
+    commitOnShortcutLabel->setEnabled(enabled);
+    commitOnShortcutComboBox->setEnabled(enabled);
+  };
+  QObject::connect(selectionShortcutModeComboBox,
+                   QOverload<int>::of(&QComboBox::currentIndexChanged),
+                   this, update_shortcut_controls);
+  update_shortcut_controls(selectionShortcutModeComboBox->currentIndex());
 
   historyLearningLevelComboBox->addItem(tr("Yes"));
   historyLearningLevelComboBox->addItem(tr("Yes (don't record new data)"));
@@ -621,13 +668,22 @@ ConfigDialog::ConfigDialog()
                    SLOT(EditZenzFeedback()));
   QObject::connect(editUserDictionaryButton, SIGNAL(clicked()), this,
                    SLOT(EditUserDictionary()));
+  const auto user_hint = QStringLiteral(
+      "単語や表現を登録したり、外部ファイルを参照したりできます。"
+      "登録語は本体の入力設定に従って使われます。");
+  label_6->setToolTip(user_hint);
+  editUserDictionaryButton->setToolTip(user_hint);
   // Keep the external overlay distinct from user_dictionary.db.
   auto* external_header = new QFrame(dictionaryTab);
   auto* header_layout = new QHBoxLayout(external_header);
   header_layout->setContentsMargins(9, 9, 9, 9);
   header_layout->setSpacing(6);
-  header_layout->addWidget(
-      new QLabel(QStringLiteral("外部辞書"), external_header));
+  const auto candidate_hint = QStringLiteral(
+      "TSVファイルから、入力した読みに対応する文字列を変換候補に追加します。"
+      "通常の第1候補は変更しません。");
+  auto* candidate_title = new QLabel(QStringLiteral("変換候補辞書"), external_header);
+  candidate_title->setToolTip(candidate_hint);
+  header_layout->addWidget(candidate_title);
   auto* separator = new QFrame(external_header);
   separator->setFrameShape(QFrame::HLine);
   separator->setFrameShadow(QFrame::Sunken);
@@ -640,11 +696,12 @@ ConfigDialog::ConfigDialog()
   // the enable switch; the registered-file summary follows directly below.
   auto* external_action_row = new QHBoxLayout();
   external_dictionary_enabled_ =
-      new QCheckBox(QStringLiteral("外部 TSV 辞書を使用する"), external_controls);
+      new QCheckBox(QStringLiteral("変換候補辞書を使用する"), external_controls);
   external_action_row->addWidget(external_dictionary_enabled_);
   external_action_row->addStretch(1);
   auto* manage_external =
-      new QPushButton(QStringLiteral("外部辞書の設定…"), external_controls);
+      new QPushButton(QStringLiteral("変換候補辞書の設定…"), external_controls);
+  manage_external->setToolTip(candidate_hint);
   external_action_row->addWidget(manage_external);
   controls_layout->addLayout(external_action_row);
   external_dictionary_summary_ =
@@ -658,7 +715,7 @@ ConfigDialog::ConfigDialog()
   QObject::connect(manage_external, &QPushButton::clicked, this, [this]() {
     bool enabled = external_dictionary_enabled_->isChecked();
     auto sources = external_dictionary_sources_;
-    if (ExternalDictionarySettingsDialog::Edit(this, &enabled, &sources)) {
+    if (ExternalDictionarySettingsDialog::Edit(this, &enabled, &sources, client_.get())) {
       external_dictionary_sources_ = std::move(sources);
       external_dictionary_enabled_->setChecked(enabled);
       external_dictionary_summary_->setText(
@@ -690,6 +747,12 @@ ConfigDialog::ConfigDialog()
                    this, &ConfigDialog::SelectRomanPreset);
   editKeymapButton->setText(tr("Edit..."));
   editRomanTableButton->setText(tr("Edit..."));
+  editLogicalLayoutButton->setText(tr("Edit..."));
+  QObject::connect(logicalLayoutPresetComboBox,
+                   QOverload<int>::of(&QComboBox::currentIndexChanged),
+                   this, &ConfigDialog::SelectLogicalLayoutPreset);
+  QObject::connect(editLogicalLayoutButton, &QPushButton::clicked, this,
+                   &ConfigDialog::EditLogicalLayout);
   QObject::connect(inputModeComboBox, SIGNAL(currentIndexChanged(int)), this,
                    SLOT(SelectInputModeSetting(int)));
   QObject::connect(dimPendingRomanInputCheckBox, SIGNAL(toggled(bool)),
@@ -698,6 +761,10 @@ ConfigDialog::ConfigDialog()
                    pendingRomanDimnessSpinBox, SLOT(setEnabled(bool)));
   QObject::connect(liveConversionCheckBox, SIGNAL(stateChanged(int)), this,
                    SLOT(SelectLiveConversionSetting(int)));
+  connect(liveBackspaceReadingCheckBox, &QCheckBox::toggled, this,
+          &ConfigDialog::UpdateLiveBackspaceControls);
+  connect(liveBackspaceResumeCheckBox, &QCheckBox::toggled, this,
+          &ConfigDialog::UpdateLiveBackspaceControls);
   QObject::connect(zenzLiveCorrectionCheckBox, SIGNAL(stateChanged(int)), this,
                    SLOT(SelectZenzLiveCorrectionSetting(int)));
   QObject::connect(zenzDeferLiveConversionDisplayCheckBox,
@@ -717,6 +784,10 @@ ConfigDialog::ConfigDialog()
   QObject::connect(zenzFeedbackAutoBlockCheckBox,
                    SIGNAL(stateChanged(int)), this,
                    SLOT(SelectZenzFeedbackAutoBlockSetting(int)));
+  QObject::connect(mitsumeRankingCheckBox, &QCheckBox::toggled, this,
+                   [this](bool on) {
+                     mitsumeModelComboBox->setEnabled(on && !useAutoConversion->isChecked());
+                   });
   QObject::connect(useAutoConversion, SIGNAL(stateChanged(int)), this,
                    SLOT(SelectAutoConversionSetting(int)));
   QObject::connect(useDirectCommit, SIGNAL(stateChanged(int)), this,
@@ -836,6 +907,18 @@ ConfigDialog::ConfigDialog()
   IMEHotKeyDisabledCheckBox->setVisible(false);
 #endif  // _WIN32
 
+#if defined(_WIN32) || defined(__APPLE__)
+  auto typing_sound = AddTypingSoundControls(inputSupportContentLayout,
+      inputSupportScrollAreaWidgetContents, [this] { EnableApplyButton(); });
+  typing_sound_reset_ = std::move(typing_sound.reset);
+  typing_sound_modified_ = std::move(typing_sound.modified);
+  typing_sound_apply_ = std::move(typing_sound.apply);
+  typing_sound_discard_ = std::move(typing_sound.discard);
+  connect(this, &QDialog::rejected, this, [this] {
+    if (typing_sound_discard_) typing_sound_discard_();
+  });
+#endif  // _WIN32 || __APPLE__
+
   // QScrollArea does not automatically propagate child minimumSizeHint().
   // Recalculate the two tab widths after translations and platform filtering.
   const auto synchronize_minimum_width = [](QScrollArea* area,
@@ -884,8 +967,9 @@ commands::Output::ConfigUpdateResult ConfigDialog::SetConfig(
   if (!client_->CheckVersionOrRestartServer()) {
     return commands::Output::CONFIG_UPDATE_FAILED;
   }
-  return client_->CompareAndSetConfig(*server_config_snapshot_, config,
-                                      committed);
+  return english_dictionary::Save(
+      *client_, english_dictionary::Editor::kPreferences,
+      *server_config_snapshot_, config, committed);
 }
 
 bool ConfigDialog::GetConfig(config::Config *config) {
@@ -921,6 +1005,7 @@ void ConfigDialog::Reload() {
   initial_use_keyboard_to_change_preedit_method_ =
       config.use_keyboard_to_change_preedit_method();
   initial_use_mode_indicator_ = config.use_mode_indicator();
+  initial_use_mode_indicator_on_focus_ = config.use_mode_indicator_on_focus();
   initial_windows_ime_icon_style_ =
       static_cast<int>(config.windows_ime_icon_style());
 
@@ -991,7 +1076,7 @@ bool ConfigDialog::Update() {
   if (config.enable_external_dictionary() &&
       config.external_dictionary_paths_size() == 0) {
     QMessageBox::warning(this, windowTitle(),
-                         QStringLiteral("外部辞書ファイルを追加してください。"));
+                         QStringLiteral("変換候補辞書にファイルを追加してください。"));
     return false;
   }
 
@@ -1056,7 +1141,9 @@ bool ConfigDialog::Update() {
        config.use_keyboard_to_change_preedit_method());
 
   const bool use_mode_indicator_changed =
-      (initial_use_mode_indicator_ != config.use_mode_indicator());
+      (initial_use_mode_indicator_ != config.use_mode_indicator()) ||
+      (initial_use_mode_indicator_on_focus_ !=
+       config.use_mode_indicator_on_focus());
 
 #ifdef _WIN32
   const bool windows_ime_icon_style_changed =
@@ -1120,6 +1207,7 @@ bool ConfigDialog::Update() {
                              tr("Input mode indicator setting is enabled from"
                                 " new applications."));
     initial_use_mode_indicator_ = config.use_mode_indicator();
+    initial_use_mode_indicator_on_focus_ = config.use_mode_indicator_on_focus();
   }
 
 #ifdef _WIN32
@@ -1216,6 +1304,14 @@ bool ConfigDialog::Update() {
 #endif  // __APPLE__
 
   RecordCurrentStateAsApplied();
+#if defined(_WIN32) || defined(__APPLE__)
+  // Conversion config has committed. A failed sound save must stay retryable;
+  // do not close the dialog or mark its draft applied.
+  if (typing_sound_apply_ && !typing_sound_apply_()) {
+    EnableApplyButton();
+    return false;
+  }
+#endif  // _WIN32 || __APPLE__
   EnableApplyButton();
 
   return true;
@@ -1250,8 +1346,6 @@ constexpr uint32_t kDefaultPendingRomanDimnessPercent = 85;
 constexpr uint32_t kMinPendingRomanDimnessPercent = 0;
 constexpr uint32_t kMaxPendingRomanDimnessPercent = 100;
 
-constexpr uint32_t kDefaultLiveConversionDelayMsec = 228;
-constexpr uint32_t kMaxLiveConversionDelayMsec = 1000;
 constexpr uint32_t kDefaultLiveConversionMinKeyLength = 2;
 constexpr uint32_t kMinLiveConversionMinKeyLength = 1;
 constexpr uint32_t kMaxLiveConversionMinKeyLength = 20;
@@ -1347,37 +1441,15 @@ uint32_t GetColorButtonRgb(const QPushButton *button,
   return value.toUInt();
 }
 
-struct CandidateWindowPaletteDefaults {
-  uint32_t background_color;
-  uint32_t text_color;
-  uint32_t selected_background_color;
-  uint32_t selected_border_color;
-  uint32_t border_color;
-  uint32_t shortcut_text_color;
-  uint32_t shortcut_background_color;
-  uint32_t description_text_color;
-  uint32_t footer_text_color;
-  uint32_t footer_background_color;
-  uint32_t footer_border_color;
-  uint32_t scrollbar_background_color;
-  uint32_t scrollbar_indicator_color;
-};
+using renderer::candidate_appearance::CandidateWindowPaletteDefaults;
+using renderer::candidate_appearance::kLightCandidatePalette;
+using renderer::candidate_appearance::kDarkCandidatePalette;
 
 struct RubyWindowPaletteDefaults {
   uint32_t background_color;
   uint32_t text_color;
   uint32_t border_color;
 };
-
-constexpr CandidateWindowPaletteDefaults kLightCandidatePalette = {
-    0xffffff, 0x000000, 0xd1eaff, 0x7facdd, 0x969696,
-    0x777777, 0xf3f4ff, 0x888888, 0x4c4c4c, 0xffffff,
-    0x606060, 0xe0e0e0, 0x7590b8};
-
-constexpr CandidateWindowPaletteDefaults kDarkCandidatePalette = {
-    0x181b20, 0xe6edf3, 0x242b34, 0x3f4b59, 0x323840,
-    0x96a0aa, 0x181b20, 0x8b949e, 0xb7c0c9, 0x161a1f,
-    0x2a3037, 0x1d2228, 0x4b5766};
 
 constexpr RubyWindowPaletteDefaults kLightRubyPalette = {
     0xffffff, 0x000000, 0x969696};
@@ -1452,6 +1524,109 @@ int GetComboCurrentData(const QComboBox* combo, int default_value) {
   const QVariant data = combo->currentData();
   return data.isValid() ? data.toInt() : default_value;
 }
+
+#if defined(_WIN32) || defined(__APPLE__)
+using CandidatePresentation = config::Config::CandidatePresentation;
+
+CandidatePresentation ReadCandidatePresentation(const QObject* parent,
+                                                const QString& prefix) {
+  namespace appearance = renderer::candidate_appearance;
+  CandidatePresentation result;
+  if (const auto* mode = parent->findChild<QComboBox*>(prefix + "PagingComboBox")) {
+    if (mode->currentData().toBool()) result.set_fixed_pages(true);
+  }
+  if (const auto* margin = parent->findChild<QSpinBox*>(prefix + "ScrollMarginSpinBox")) {
+    const uint32_t rows = static_cast<uint32_t>(margin->value());
+    if (rows != CandidatePresentation::default_instance().scroll_margin()) {
+      result.set_scroll_margin(rows);
+    }
+  }
+  if (const auto* spin = parent->findChild<QSpinBox*>(prefix + "SpacingAdjustmentSpinBox")) {
+    const int value = appearance::ClampSpacingAdjustment(spin->value());
+    if (value != 0) result.set_spacing_adjustment(value);
+  }
+  const auto mode = appearance::NormalizeSelectionMode(GetComboCurrentData(
+      parent->findChild<QComboBox*>(prefix + "SelectionStyleComboBox"), 0));
+  if (mode != appearance::SelectionMode::kAccent) {
+    result.set_selection_style(static_cast<CandidatePresentation::SelectionStyle>(mode));
+  }
+  // A legacy absent color is initialized from the existing selected-border
+  // chip when loading. In custom mode all 14 displayed colors are saved.
+  // Outside custom mode retain a stored color without applying it.
+  const auto* button = FindButton(parent, prefix + "SelectionColorButton");
+  const bool custom = GetComboCurrentData(
+      parent->findChild<QComboBox*>(prefix + "ColorThemeComboBox"),
+      config::Config::RENDERER_WINDOW_COLOR_AUTO) ==
+      config::Config::RENDERER_WINDOW_COLOR_CUSTOM;
+  if (button && (custom || button->property("selectionColorExplicit").toBool())) {
+    result.set_selection_color(GetColorButtonRgb(
+        button, appearance::kDefaultCustomSelectionColor) & 0xffffff);
+  }
+  return result;
+}
+
+QString StatusUiText(const char* english, const char* japanese);
+
+void UpdateCandidatePresentationControls(QObject* parent, const QString& prefix) {
+  namespace appearance = renderer::candidate_appearance;
+  const auto mode = appearance::NormalizeSelectionMode(GetComboCurrentData(
+      parent->findChild<QComboBox*>(prefix + "SelectionStyleComboBox"), 0));
+  const bool decorated = mode != appearance::SelectionMode::kBackground;
+  if (auto* label = parent->findChild<QLabel*>(prefix + "SelectionColorLabel")) {
+    label->setText(mode == appearance::SelectionMode::kAccent
+                       ? StatusUiText("Accent color", "アクセントの色")
+                   : mode == appearance::SelectionMode::kOutline
+                       ? StatusUiText("Selection outline color", "選択枠の色")
+                       : StatusUiText("Selection decoration color", "選択装飾の色"));
+    label->setEnabled(decorated);
+  }
+  if (auto* button = FindButton(parent, prefix + "SelectionColorButton")) {
+    button->setEnabled(decorated);
+  }
+}
+
+void LoadCandidatePresentation(QObject* parent, const QString& prefix,
+                               const CandidatePresentation& options) {
+  namespace appearance = renderer::candidate_appearance;
+  SetComboCurrentData(parent->findChild<QComboBox*>(prefix + "PagingComboBox"),
+                      options.fixed_pages() ? 1 : 0);
+  if (auto* margin = parent->findChild<QSpinBox*>(prefix + "ScrollMarginSpinBox")) {
+    margin->setValue(std::min<uint32_t>(options.scroll_margin(), 4));
+  }
+  if (auto* spin = parent->findChild<QSpinBox*>(prefix + "SpacingAdjustmentSpinBox")) {
+    spin->setValue(appearance::ClampSpacingAdjustment(options.spacing_adjustment()));
+  }
+  SetComboCurrentData(parent->findChild<QComboBox*>(prefix + "SelectionStyleComboBox"),
+      static_cast<int>(appearance::NormalizeSelectionMode(options.selection_style())));
+  // Load after the 13 ordinary palette chips so legacy unset colors use the
+  // same preferred RGB as C3, not an unrelated hard-coded color.
+  if (auto* button = FindButton(parent, prefix + "SelectionColorButton")) {
+    SetColorButton(button, options.has_selection_color()
+        ? options.selection_color() & 0xffffff
+        : GetColorButtonRgb(FindButton(parent, prefix + "SelectedBorderColorButton"),
+                            kLightCandidatePalette.selected_border_color));
+    const bool custom = GetComboCurrentData(
+        parent->findChild<QComboBox*>(prefix + "ColorThemeComboBox"),
+        config::Config::RENDERER_WINDOW_COLOR_AUTO) ==
+        config::Config::RENDERER_WINDOW_COLOR_CUSTOM;
+    button->setProperty("selectionColorExplicit",
+                        options.has_selection_color() || custom);
+  }
+  UpdateCandidatePresentationControls(parent, prefix);
+}
+
+// Preserve unknown nested fields from a newer release when editing known
+// controls. Defaults need not create a new submessage in an existing config.
+void SaveCandidatePresentation(const CandidatePresentation& pending,
+                               CandidatePresentation* output) {
+  output->clear_spacing_adjustment();
+  output->clear_selection_style();
+  output->clear_selection_color();
+  output->clear_fixed_pages();
+  output->clear_scroll_margin();
+  output->MergeFrom(pending);
+}
+#endif  // _WIN32 || __APPLE__
 
 void SetCandidatePaletteButtons(QObject* parent, const QString& prefix,
                                 const CandidateWindowPaletteDefaults& palette) {
@@ -1548,6 +1723,45 @@ RubyWindowPaletteDefaults GetRubyPaletteButtons(
   }
   return palette;
 }
+
+#if defined(_WIN32) || defined(__APPLE__)
+void SetSelectionPaletteButton(QObject* parent, const QString& prefix,
+                               uint32_t rgb) {
+  if (auto* button = FindButton(parent, prefix + "SelectionColorButton")) {
+    SetColorButton(button, rgb & 0xffffff);
+    button->setProperty("selectionColorExplicit", true);
+  }
+}
+#endif  // _WIN32 || __APPLE__
+
+#if defined(_WIN32) || defined(__APPLE__)
+constexpr int kCustomPalettePreset = -1;
+constexpr int kThemePalettePreset = -2;
+
+void RefreshColorPresetPicker(QObject* parent, const QString& prefix) {
+  namespace appearance = renderer::candidate_appearance;
+  auto* picker = parent->findChild<QComboBox*>(prefix + "ColorPresetPicker");
+  if (!picker) return;
+  const bool custom = GetComboCurrentData(
+      parent->findChild<QComboBox*>(prefix + "ColorThemeComboBox"),
+      config::Config::RENDERER_WINDOW_COLOR_AUTO) ==
+      config::Config::RENDERER_WINDOW_COLOR_CUSTOM;
+  int matching = kThemePalettePreset;
+  if (custom) {
+    if (prefix == QStringLiteral("rubyWindow")) {
+      const auto colors = GetRubyPaletteButtons(parent, prefix, kLightRubyPalette);
+      matching = appearance::FindRubyColorPreset(
+          colors.background_color, colors.text_color, colors.border_color);
+    } else {
+      const auto colors = GetCandidatePaletteButtons(parent, prefix, kLightCandidatePalette);
+      matching = appearance::FindCandidateColorPreset(colors, GetColorButtonRgb(
+          FindButton(parent, prefix + "SelectionColorButton"), colors.selected_border_color));
+    }
+  }
+  const QSignalBlocker blocker(picker);
+  SetComboCurrentData(picker, matching);
+}
+#endif  // _WIN32 || __APPLE__
 
 void SetCandidatePaletteButtonsFromProto(
     QObject* parent, const QString& prefix,
@@ -2166,10 +2380,10 @@ void ShowZenzFeedbackManagementDialog(QWidget* parent,
                              "mixed_japanese_ascii / sensitive_like などの"
                              "非可逆な文脈クラスだけを保存します。\n\n"
                              "【いつ採用として記録されるか】\n"
-                             "Zenz 補正が表示され、その補正結果を Enter や"
+                             "Zenz 補正が表示され、その補正結果を %1 や"
                              "句読点・記号の単打確定などでそのまま確定した場合、"
                              "採用候補として一時保留されます。"
-                             "その後、次の実テキスト入力までに Backspace / Escape / "
+                             "その後、次の実テキスト入力までに %2 / %3 / "
                              "Revert / Undo などで取り消されなかった場合だけ、"
                              "採用として保存されます。"
                              "また、表示された Zenz 補正を通常変換へ戻した後、または"
@@ -2178,7 +2392,7 @@ void ShowZenzFeedbackManagementDialog(QWidget* parent,
                              "hidden match は Zenz feedback の統計だけを更新し、通常 Mozc "
                              "履歴への追加学習は行いません。\n\n"
                              "【いつ却下として記録されるか】\n"
-                             "Zenz 補正が表示された後に Space や候補移動などで"
+                             "Zenz 補正が表示された後に %4 や候補移動などで"
                              "通常変換へ戻り、最終的に Zenz 補正とは異なる値で"
                              "確定された場合、その Zenz 補正は却下として保存されます。"
                              "自動ブロック中も、hidden Zenz 補正と同じ読み全体を"
@@ -2231,7 +2445,11 @@ void ShowZenzFeedbackManagementDialog(QWidget* parent,
                              "そのため、この画面でフィードバック学習データを削除しても、"
                              "通常の変換履歴にすでに反映された内容は削除されません。"
                              "通常の変換履歴を消したい場合は、設定画面の辞書タブ内にある"
-                             "学習履歴のクリアを使用してください。"));
+                             "学習履歴のクリアを使用してください。")
+                             .arg(KeyBindingLabel("Enter"),
+                                  KeyBindingLabel("Backspace"),
+                                  KeyBindingLabel("Escape"),
+                                  KeyBindingLabel("Space")));
                    });
 
   QHBoxLayout* search_layout = new QHBoxLayout;
@@ -3962,6 +4180,287 @@ class ModeIndicatorPreviewWidget final : public QWidget {
 };
 #endif  // _WIN32
 
+#if defined(_WIN32) || defined(__APPLE__)
+// Qt paints the preview, but v7 geometry and contrast policy are shared with
+// the native renderer. Never create a native renderer window or save config
+// while editing. Use measured sample text rather than a fixed-size mockup.
+void PaintRefinedCandidatePreview(
+    QPainter& painter, const QRectF& available, const QFont& base_font,
+    const CandidateWindowPaletteDefaults& palette, bool suggestion,
+    int size_percent, int corner, int opacity, int spread, int shadow_opacity,
+    int distance, int angle, const CandidatePresentation& presentation) {
+  namespace appearance = renderer::candidate_appearance;
+  const auto mode = appearance::NormalizeSelectionMode(presentation.selection_style());
+  const uint32_t preferred_selection_color = presentation.has_selection_color()
+      ? presentation.selection_color() : palette.selected_border_color;
+  renderer::RendererStyle style;
+  renderer::RendererStyleHandler::GetDefaultRendererStyle(&style);
+  renderer::RendererStyleHandler::ApplyCandidateWindowSize(
+      std::clamp(size_percent, 80, 300), &style);
+  const auto role_font = [&](const renderer::RendererStyle::TextStyle& role,
+                             bool candidate, double factor = 1.0) {
+    QFont font = base_font;
+    if (!candidate) {
+      font.setWeight(QFont::Normal);
+    }
+    if (role.has_font_size() && role.font_size() > 0) {
+      font.setPixelSize(std::max(1, static_cast<int>(
+          std::lround(role.font_size() * factor))));
+    } else if (factor != 1.0) {
+      const QFontMetricsF metrics(font);
+      font.setPixelSize(std::max(1, static_cast<int>(
+          std::lround(metrics.height() * factor))));
+    }
+    return font;
+  };
+  const QFont value_font = role_font(style.candidate_style(), true);
+  const QFont shortcut_font = role_font(style.shortcut_style(), false);
+  const QFont description_font = role_font(style.description_style(), false);
+  const QFont footer_font = role_font(style.footer_style(), false);
+  const QFont label_font = role_font(style.footer_style(), false,
+                                     appearance::kFooterLabelFontScale);
+  const auto measure = [](const QFont& font, const QString& text) {
+    const QFontMetricsF metrics(font);
+    return Size(static_cast<int>(std::ceil(metrics.horizontalAdvance(text))),
+                static_cast<int>(std::ceil(metrics.height())));
+  };
+  const auto to_qrect = [](const Rect& rect) {
+    return QRectF(rect.Left(), rect.Top(), rect.Width(), rect.Height());
+  };
+  constexpr int kRows = 3;
+  enum Column { kAccent, kShortcut, kGap1, kValue, kGap2, kDescription,
+                kMarker, kColumns };
+  const QString values[kRows] = {QStringLiteral("進める"),
+                                 QStringLiteral("勧める"),
+                                 QStringLiteral("すすめる")};
+  const QString description = QStringLiteral("ひらがな");
+  const QString label = QString::fromStdString(
+      key_display::DefaultCandidateActionLabel(suggestion));
+#ifdef __APPLE__
+  constexpr int edge = 0;  // Native Mac layout has no extra body edge row.
+#else
+  const int edge = suggestion ? appearance::kCompactBodyEdgePadding
+                              : appearance::kBodyEdgePadding;
+#endif
+  const QString index = presentation.fixed_pages() ? QStringLiteral("1/2")
+                                                   : QStringLiteral("1/6");
+  const int border = appearance::CandidateChromeSafeInset(corner, 1);
+  const int base_padding = std::max({0, style.row_rect_padding(),
+      suggestion ? 0 : appearance::kHorizontalConversionPadding});
+  const int padding = appearance::CandidateSelectionHorizontalPadding(
+      base_padding, 1.0, mode);
+  renderer::TableLayout layout;
+  layout.Initialize(kRows, kColumns);
+  layout.SetWindowBorder(border);
+  layout.SetRowRectPadding(padding, appearance::AdjustCandidateSpacing(
+      base_padding, presentation.spacing_adjustment(), 1.0, mode,
+      appearance::CandidateStandardSpacingAdjustment(
+          /*vertical=*/false, /*conversion=*/!suggestion)));
+  layout.SetVScrollBar(appearance::CandidateScrollbarReservation(
+      std::max(1, style.scrollbar_width()), appearance::kScrollbarExtraWidth,
+      appearance::kScrollbarMinimumVisibleWidth, appearance::kScrollbarInset));
+  layout.EnsureHeaderSize(Size(0, edge));
+  if (mode == appearance::SelectionMode::kAccent) {
+    layout.EnsureCellSize(kAccent, Size(appearance::kAccentGutter, 0));
+  }
+#ifdef __APPLE__
+  // Mirror CandidateView's logical-point metrics; Qt's rasterization remains
+  // illustrative. AppKit pads text cells using the renderer TextStyle.
+  const auto measure_role = [&](const QFont& font, const QString& text,
+                                const renderer::RendererStyle::TextStyle& role) {
+    Size size = measure(font, text);
+    size.width += role.left_padding() + role.right_padding();
+    return size;
+  };
+  layout.EnsureCellSize(kGap1, measure(
+      role_font(style.gap1_style(), false), QStringLiteral(" ")));
+  for (int i = 0; i < kRows; ++i) {
+    layout.EnsureCellSize(kShortcut, measure_role(shortcut_font,
+        QString::number(i + 1), style.shortcut_style()));
+    layout.EnsureCellSize(kValue, measure_role(value_font,
+        values[i] + QStringLiteral("  "), style.candidate_style()));
+  }
+  layout.EnsureCellSize(kDescription, measure_role(description_font,
+      description, style.description_style()));
+  layout.EnsureColumnsWidth(kValue, kDescription,
+      measure(value_font, QString::fromStdString(
+          style.column_minimum_width_string())).width);
+#else
+  layout.EnsureCellSize(kGap1, measure(value_font, QStringLiteral(" ")));
+  layout.EnsureCellSize(kGap2, measure(value_font, QStringLiteral("   ")));
+  for (int i = 0; i < kRows; ++i) {
+    layout.EnsureCellSize(kShortcut, measure(shortcut_font,
+        QStringLiteral(" %1 ").arg(i + 1)));
+    layout.EnsureCellSize(kValue, measure(value_font, values[i]));
+  }
+  layout.EnsureCellSize(kDescription,
+                        measure(description_font, description + QStringLiteral(" ")));
+#endif
+  layout.EnsureCellSize(kMarker, Size(
+      appearance::CandidateInformationMarkerReservation(
+          appearance::kInformationMarkerThickness,
+          appearance::kInformationMarkerTrailingGap,
+          appearance::kInformationMarkerTextGap, padding), 0));
+#ifdef __APPLE__
+  const Size label_size = label.isEmpty() ? Size() : measure_role(
+      label_font, label, style.footer_style());
+  const Size index_size = measure_role(footer_font, index, style.footer_style());
+  const int label_gap = label.isEmpty() ? 0 : appearance::kFooterHorizontalPadding;
+#else
+  const Size label_size = measure(label_font, QStringLiteral(" ") + label + QStringLiteral(" "));
+  const Size index_size = measure(footer_font, index);
+  constexpr int label_gap = 0;
+#endif
+  Size footer_size = appearance::PadCandidateFooter(
+      Size(label_size.width + label_gap + index_size.width,
+           std::max(label_size.height, index_size.height)),
+      appearance::kFooterHorizontalPadding,
+      appearance::kFooterVerticalPadding,
+      appearance::kFooterSeparatorHeight);
+  footer_size.height += edge;
+  layout.EnsureFooterSize(footer_size);
+  layout.FreezeLayout();
+  const Size size = layout.GetTotalSize();
+  if (size.width <= 0 || size.height <= 0 || available.isEmpty()) {
+    return;
+  }
+  // Account for the shadow when fitting the complete natural layout. The
+  // sample is scaled as a whole, including font, corner and marker metrics.
+  const int shadow_extent = spread > 0 && shadow_opacity > 0
+      ? spread + distance : 0;
+  const double scale = std::min({1.20,
+      available.width() / (size.width + 2.0 * shadow_extent),
+      available.height() / (size.height + 2.0 * shadow_extent)});
+  painter.save();
+  painter.translate(available.center());
+  painter.scale(scale, scale);
+  painter.translate(-size.width / 2.0, -size.height / 2.0);
+  const QRectF window(0, 0, size.width, size.height);
+  const double radius = std::clamp<double>(corner, 0.0,
+      std::min(size.width, size.height) / 2.0);
+  const double radians = angle * 3.141592653589793 / 180.0;
+  const double dx = std::cos(radians) * distance;
+  const double dy = std::sin(radians) * distance;
+  // Shadow and font rasterization remain illustrative, as in the old preview.
+  for (int i = std::min(spread, 16); i >= 1; --i) {
+    QColor shade = Qt::black;
+    shade.setAlpha(std::clamp(shadow_opacity * 255 /
+        (100 * std::max(1, std::min(spread, 16))), 0, 255));
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(shade);
+    painter.drawRoundedRect(window.adjusted(-i, -i, i, i).translated(dx, dy),
+                            radius + i, radius + i);
+  }
+  painter.setOpacity(opacity / 100.0);
+  const auto rounded = [&](const Rect& r, int radius, uint32_t rgb) {
+    if (r.IsRectEmpty()) return;
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(RgbHexToQColor(rgb));
+    painter.drawRoundedRect(to_qrect(r), radius, radius);
+  };
+  const uint32_t frame = appearance::ResolveSelectionContrastColor(
+      palette.border_color, palette.background_color, appearance::kFrameContrast);
+  painter.setPen(QPen(RgbHexToQColor(frame), 1));
+  painter.setBrush(RgbHexToQColor(palette.background_color));
+  painter.drawRoundedRect(window.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
+  QPainterPath clip;
+  clip.addRoundedRect(window.adjusted(1, 1, -1, -1),
+                      std::max(0.0, radius - 1), std::max(0.0, radius - 1));
+  painter.setClipPath(clip);
+  painter.fillRect(to_qrect(layout.GetColumnRect(kShortcut)),
+                   RgbHexToQColor(palette.shortcut_background_color));
+  const auto selection = appearance::MakeCandidateSelectionGeometry(
+      layout.GetRowRect(0), false, layout.GetColumnRect(kAccent).Right(),
+      appearance::kSelectionHorizontalInset, appearance::kSelectionVerticalInset,
+      appearance::kSelectionAccentMargin,
+      mode == appearance::SelectionMode::kAccent ? appearance::kSelectionAccentThickness : 0,
+      appearance::kSelectionTextGap, appearance::kSelectionRadius);
+  if (mode != appearance::SelectionMode::kOutline) {
+    rounded(selection.background, selection.radius, palette.selected_background_color);
+  }
+  if (mode == appearance::SelectionMode::kOutline) {
+    const auto inner = appearance::MakeCandidateSelectionInterior(selection, 1);
+    rounded(selection.background, selection.radius,
+        appearance::ResolveSelectionContrastColor(preferred_selection_color,
+            palette.selected_background_color, appearance::kSelectionOutlineContrast));
+    rounded(inner.background, inner.radius, palette.selected_background_color);
+  } else if (mode == appearance::SelectionMode::kAccent && !selection.accent.IsRectEmpty()) {
+    rounded(selection.accent, appearance::CandidateScrollbarRadius(selection.accent),
+        appearance::ResolveSelectionAccent(preferred_selection_color,
+                                          palette.selected_background_color));
+  }
+  const auto draw_text = [&](const Rect& rect, const QFont& font,
+                             uint32_t color, int alignment, const QString& text) {
+    painter.setFont(font);
+    painter.setPen(RgbHexToQColor(color));
+    painter.drawText(to_qrect(rect), alignment | Qt::AlignVCenter |
+                     Qt::TextSingleLine, text);
+  };
+  for (int i = 0; i < kRows; ++i) {
+    draw_text(layout.GetCellRect(i, kShortcut), shortcut_font,
+              palette.shortcut_text_color, Qt::AlignHCenter, QString::number(i + 1));
+    draw_text(layout.GetCellRect(i, kValue), value_font, palette.text_color,
+              Qt::AlignLeft, values[i]);
+  }
+  draw_text(layout.GetCellRect(2, kDescription), description_font,
+            palette.description_text_color, Qt::AlignLeft, description);
+  const Rect marker = appearance::MakeCandidateInformationMarkerRect(
+      layout.GetRowRect(0), false, appearance::kInformationMarkerThickness,
+      appearance::kInformationMarkerTrailingGap,
+      appearance::kInformationMarkerCrossInset);
+  rounded(marker, appearance::CandidateScrollbarRadius(marker),
+#ifdef __APPLE__
+          palette.selected_border_color);
+#else
+          palette.scrollbar_indicator_color);
+#endif
+  const auto scrollbar = appearance::MakeCandidateScrollbarGeometry(
+      layout.GetVScrollBarRect(), false, 0, appearance::kScrollbarInset,
+      0, kRows - 1, 6);
+  rounded(scrollbar.track, appearance::CandidateScrollbarRadius(scrollbar.track),
+          palette.scrollbar_background_color);
+  rounded(scrollbar.thumb, appearance::CandidateScrollbarRadius(scrollbar.thumb),
+          appearance::ResolveSelectionContrastColor(
+              palette.scrollbar_indicator_color, palette.scrollbar_background_color,
+              appearance::kScrollbarThumbContrast));
+  Rect footer = layout.GetFooterRect();
+  footer.DeflateRect(0, edge, 0, 0);
+  const Rect separator = appearance::InsetCandidateFooter(
+      Rect(footer.Left(), footer.Top(), footer.Width(),
+           appearance::kFooterSeparatorHeight),
+      appearance::kFooterHorizontalPadding, 0);
+  painter.fillRect(to_qrect(separator), RgbHexToQColor(
+      appearance::ResolveSelectionContrastColor(palette.footer_border_color,
+          palette.background_color, appearance::kFooterSeparatorContrast)));
+  footer.DeflateRect(0, appearance::kFooterSeparatorHeight, 0, 0);
+  painter.fillRect(to_qrect(footer), RgbHexToQColor(palette.footer_background_color));
+  const auto footer_geometry = appearance::MakeCandidateFooterGeometry(
+      appearance::InsetCandidateFooter(footer, appearance::kFooterHorizontalPadding,
+                                       appearance::kFooterVerticalPadding),
+      Size(), index_size.width);
+#ifdef __APPLE__
+  // The footer gap is a reserved lane, not text padding. Keep text within
+  // its measured slot just as the native renderer does.
+  Rect label_rect = footer_geometry.label;
+  label_rect.DeflateRect(style.footer_style().left_padding(), 0,
+      style.footer_style().right_padding() + label_gap, 0);
+  Rect index_rect = footer_geometry.index;
+  index_rect.DeflateRect(style.footer_style().left_padding(), 0,
+      style.footer_style().right_padding(), 0);
+  if (!label.isEmpty() && !label_rect.IsRectEmpty()) {
+    draw_text(label_rect, label_font, palette.footer_text_color, Qt::AlignLeft, label);
+  }
+  draw_text(index_rect, footer_font, palette.footer_text_color, Qt::AlignRight, index);
+#else
+  draw_text(footer_geometry.label, label_font, palette.footer_text_color,
+            Qt::AlignLeft, QStringLiteral(" ") + label + QStringLiteral(" "));
+  draw_text(footer_geometry.index, footer_font, palette.footer_text_color,
+            Qt::AlignRight, index);
+#endif
+  painter.restore();
+}
+#endif  // _WIN32 || __APPLE__
+
 // A settings-only approximation of the renderer output.  This never creates
 // a renderer window or writes to ConfigHandler: it reads the unsaved Qt widgets.
 class RendererWindowAppearancePreview final : public QWidget {
@@ -4058,8 +4557,13 @@ class RendererWindowAppearancePreview final : public QWidget {
                ? QStringLiteral("suggestWindow")
                : QStringLiteral("rubyWindow"));
     const int size_percent = get_value(prefix + "SizePercentSpinBox", 100);
+    const auto& defaults = config::Config::default_instance();
     const int corner = get_value(prefix + "CornerRadiusSpinBox",
-                                 kind_ == Kind::kRuby ? 9 : 6);
+        kind_ == Kind::kCandidate
+            ? defaults.candidate_window_custom_corner_radius()
+            : kind_ == Kind::kSuggestion
+                ? defaults.suggest_window_custom_corner_radius()
+                : defaults.ruby_window_custom_corner_radius());
     const int opacity = get_value(prefix + "OpacityPercentSpinBox",
                                   kind_ == Kind::kRuby ? 90 : 100);
     const int spread = get_value(prefix + "ShadowSizeSpinBox", 5);
@@ -4093,6 +4597,34 @@ class RendererWindowAppearancePreview final : public QWidget {
         ? std::clamp(13.0 * size_factor, 10.4, 26.0)
         : std::clamp(10.0 * size_factor, 8.0, 18.0));
 
+#if defined(_WIN32) || defined(__APPLE__)
+    if (kind_ != Kind::kRuby) {
+      auto presentation = ReadCandidatePresentation(settings_, prefix);
+      if (target_theme != config::Config::RENDERER_WINDOW_COLOR_CUSTOM) {
+        presentation.clear_selection_color();
+      } else if (follows_candidate) {
+        const auto candidate = ReadCandidatePresentation(settings_, candidate_prefix);
+        if (candidate.has_selection_color()) {
+          presentation.set_selection_color(candidate.selection_color());
+        } else {
+          presentation.clear_selection_color();
+        }
+      }
+      PaintRefinedCandidatePreview(
+          painter, QRectF(rect()).adjusted(15, 28, -15, -10), text_font,
+          candidate_like, kind_ == Kind::kSuggestion, size_percent, corner,
+          opacity, spread, shadow_opacity, distance, angle, presentation);
+      painter.setPen(palette().color(QPalette::Text));
+      QFont label_font = font();
+      label_font.setPointSizeF(std::max(8.0, label_font.pointSizeF() - 1));
+      painter.setFont(label_font);
+      painter.drawText(QRectF(12, 6, width() - 24, 19),
+                       Qt::AlignLeft | Qt::AlignVCenter,
+                       StatusUiText("Preview (illustrative)", "プレビュー（表示例）"));
+      return;
+    }
+#endif  // _WIN32 || __APPLE__
+
     // The real Windows ruby window sizes itself to the measured reading text
     // plus horizontal/vertical padding, rather than using a fixed 225x60 box.
     // A short reading makes the representative live-conversion overlay clear.
@@ -4101,13 +4633,18 @@ class RendererWindowAppearancePreview final : public QWidget {
     const QFontMetricsF ruby_metrics(text_font);
     // Native ruby spacing uses 144 DPI as its design baseline. Qt measures
     // here in logical pixels, so normalize the spacing for the preview.
+#ifdef __APPLE__
+    constexpr double ruby_dpi_factor = 72.0 / 144.0;
+#else
     const double ruby_dpi_factor =
         std::clamp(logicalDpiX() / 144.0, 0.5, 2.0);
+#endif
     const double ruby_pad_x =
         get_value("rubyWindowHorizontalPaddingSpinBox", 14) *
         size_factor * ruby_dpi_factor;
     const double ruby_pad_y =
-        get_value("rubyWindowVerticalPaddingSpinBox", 6) *
+        get_value("rubyWindowVerticalPaddingSpinBox",
+                  defaults.ruby_window_vertical_padding()) *
         size_factor * ruby_dpi_factor;
     const double target_width = kind_ == Kind::kRuby
         ? ruby_metrics.horizontalAdvance(ruby_reading) + 2 * ruby_pad_x
@@ -4496,10 +5033,12 @@ void ConfigDialog::InitializeRendererAppearanceControls() {
   };
   candidate_layout->addRow(StatusUiText("Corner radius", "角丸"),
                  add_effect_spin("candidateWindowCornerRadiusSpinBox", 0, 24,
-                                 6, QStringLiteral(" px")));
+                     config::Config::default_instance().candidate_window_custom_corner_radius(),
+                     QStringLiteral(" px")));
   suggestion_layout->addRow(StatusUiText("Corner radius", "角丸"),
                  add_effect_spin("suggestWindowCornerRadiusSpinBox", 0, 24,
-                                 6, QStringLiteral(" px")));
+                     config::Config::default_instance().suggest_window_custom_corner_radius(),
+                     QStringLiteral(" px")));
   candidate_layout->addRow(StatusUiText("Opacity", "透明度"),
                  add_effect_spin("candidateWindowOpacityPercentSpinBox", 20,
                                  100, 100, QStringLiteral(" %")));
@@ -5135,6 +5674,16 @@ void ConfigDialog::InitializeRendererAppearanceControls() {
   useModeIndicator->setParent(mode_indicator_body);
   useModeIndicator->show();
   mode_indicator_layout->addWidget(useModeIndicator, 0, 0, 1, 2);
+  use_mode_indicator_on_focus_ = new QCheckBox(
+      StatusUiText("Also show when a text field gains focus",
+                   "入力箇所がアクティブになったときにも表示する"),
+      mode_indicator_body);
+  use_mode_indicator_on_focus_->setObjectName(
+      QStringLiteral("useModeIndicatorOnFocus"));
+  mode_indicator_layout->addWidget(use_mode_indicator_on_focus_, 1, 0, 1, 2);
+  QObject::connect(useModeIndicator, &QCheckBox::toggled,
+                   use_mode_indicator_on_focus_, &QCheckBox::setEnabled);
+  QWidget::setTabOrder(useModeIndicator, use_mode_indicator_on_focus_);
 
   QLabel* mode_indicator_theme_label =
       new QLabel(tr("Theme"), mode_indicator_body);
@@ -5144,8 +5693,8 @@ void ConfigDialog::InitializeRendererAppearanceControls() {
   modeIndicatorThemeComboBox->setMinimumHeight(24);
   modeIndicatorThemeComboBox->setSizePolicy(QSizePolicy::Fixed,
                                              QSizePolicy::Fixed);
-  mode_indicator_layout->addWidget(mode_indicator_theme_label, 1, 0);
-  mode_indicator_layout->addWidget(modeIndicatorThemeComboBox, 1, 1, 1, 1,
+  mode_indicator_layout->addWidget(mode_indicator_theme_label, 2, 0);
+  mode_indicator_layout->addWidget(modeIndicatorThemeComboBox, 2, 1, 1, 1,
                                    Qt::AlignRight);
   mode_indicator_layout->setColumnStretch(1, 1);
 
@@ -5161,7 +5710,7 @@ void ConfigDialog::InitializeRendererAppearanceControls() {
   auto* mode_preview = new ModeIndicatorPreviewWidget(this, mode_preview_section);
   mode_preview->setObjectName(QStringLiteral("modeIndicatorLivePreview"));
   mode_preview_layout->addWidget(mode_preview);
-  mode_indicator_layout->addWidget(mode_preview_section, 2, 0, 1, 2);
+  mode_indicator_layout->addWidget(mode_preview_section, 3, 0, 1, 2);
 
   // A combo box popup can defer a scheduled update() until the next input
   // event. Paint synchronously on selection so theme changes are immediate.
@@ -5384,7 +5933,7 @@ void ConfigDialog::InitializeRendererAppearanceControls() {
                      mode_preview, [mode_preview](int) { mode_preview->repaint(); });
   }
 
-  mode_indicator_layout->addWidget(mode_indicator_custom_box, 3, 0, 1, 2);
+  mode_indicator_layout->addWidget(mode_indicator_custom_box, 4, 0, 1, 2);
   mode_indicator_root_layout->addWidget(mode_indicator_body);
 
   QObject::connect(
@@ -5606,13 +6155,16 @@ void ConfigDialog::InitializeRendererAppearanceControls() {
   add_row(1, tr("Candidate window"), "candidateWindowColorThemeComboBox",
           false, "candidateWindowSizePercentSpinBox",
           "candidateWindowCornerRadiusSpinBox",
-          "candidateWindowOpacityPercentSpinBox", 6, 100);
+          "candidateWindowOpacityPercentSpinBox",
+          config::Config::default_instance().candidate_window_custom_corner_radius(), 100);
   add_row(2, tr("Suggestion window"), "suggestWindowColorThemeComboBox", true,
           "suggestWindowSizePercentSpinBox", "suggestWindowCornerRadiusSpinBox",
-          "suggestWindowOpacityPercentSpinBox", 6, 100);
+          "suggestWindowOpacityPercentSpinBox",
+          config::Config::default_instance().suggest_window_custom_corner_radius(), 100);
   add_row(3, tr("Ruby window"), "rubyWindowColorThemeComboBox", true,
           "rubyWindowSizePercentSpinBox", "rubyWindowCornerRadiusSpinBox",
-          "rubyWindowOpacityPercentSpinBox", 9, 90);
+          "rubyWindowOpacityPercentSpinBox",
+          config::Config::default_instance().ruby_window_custom_corner_radius(), 90);
   for (int row = 0; row <= 3; ++row) {
     grid->setRowMinimumHeight(row, 24);
     grid->setRowStretch(row, 0);
@@ -5655,7 +6207,8 @@ void ConfigDialog::InitializeRendererAppearanceControls() {
   add_ruby_spacing_spin(
       1, tr("Vertical padding"),
       tr("Space between the ruby text and the top and bottom window edges."),
-      "rubyWindowVerticalPaddingSpinBox", 24, 6);
+      "rubyWindowVerticalPaddingSpinBox", 24,
+      config::Config::default_instance().ruby_window_vertical_padding());
   add_ruby_spacing_spin(
       2, tr("Distance from input text"),
       tr("Distance between the ruby window and the text being composed."),
@@ -5826,7 +6379,11 @@ void ConfigDialog::InitializeRendererAppearanceControls() {
         tr("Background"),
         tr("Text"),
         tr("Selected background"),
+#if defined(_WIN32) || defined(__APPLE__)
+        StatusUiText("Selection base color", "選択境界の基本色"),
+#else
         tr("Selected border"),
+#endif  // _WIN32 || __APPLE__
         tr("Border"),
         tr("Shortcut text"),
         tr("Shortcut background"),
@@ -5844,6 +6401,19 @@ void ConfigDialog::InitializeRendererAppearanceControls() {
                          static_cast<int>(i % 2), prefix,
                          kCandidatePaletteButtonNames[i], labels[i]);
     }
+#if defined(_WIN32) || defined(__APPLE__)
+    auto* decoration = add_palette_button(
+        palette_grid, 6, 1, prefix, "SelectionColorButton",
+        StatusUiText("Accent color", "アクセントの色"));
+    SetColorButton(decoration, kLightCandidatePalette.selected_border_color);
+    decoration->setProperty("selectionColorExplicit", false);
+    decoration->setToolTip(StatusUiText(
+        "Low contrast colors are automatically adjusted for visibility.",
+        "視認性を確保するため、コントラストが低い色は描画時に自動補正します。"));
+    auto* decoration_label = qobject_cast<QLabel*>(palette_grid->itemAtPosition(6, 2)->widget());
+    CHECK(decoration_label != nullptr);
+    decoration_label->setObjectName(prefix + "SelectionColorLabel");
+#endif  // _WIN32 || __APPLE__
     palette_grid->setColumnStretch(0, 1);
     palette_grid->setColumnStretch(2, 1);
     QHBoxLayout* load_layout = new QHBoxLayout();
@@ -5973,9 +6543,9 @@ void ConfigDialog::InitializeRendererAppearanceControls() {
                      appearance, row, 1);
     };
     add_field(0, StatusUiText("Color theme", "配色テーマ"), grid, 1);
-    add_field(1, StatusUiText("Size", "表示サイズ"), grid, 2);
-    add_field(2, StatusUiText("Corner radius", "角丸"), grid, 3);
-    add_field(3, StatusUiText("Opacity", "透明度"), grid, 4);
+    add_field(2, StatusUiText("Size", "表示サイズ"), grid, 2);
+    add_field(3, StatusUiText("Corner radius", "角丸"), grid, 3);
+    add_field(4, StatusUiText("Opacity", "透明度"), grid, 4);
     // Each window has its own font family. The candidate picker originates
     // in the existing .ui; the other two reuse the same font list builder.
     QComboBox* font_combo = nullptr;
@@ -5994,16 +6564,167 @@ void ConfigDialog::InitializeRendererAppearanceControls() {
     }
     appearance->addWidget(
         new QLabel(StatusUiText("Font family", "フォント"), appearance_box),
-        4, 0);
-    appearance->addWidget(font_combo, 4, 1);
+        5, 0);
+    appearance->addWidget(font_combo, 5, 1);
     font_combo->show();
     appearance->addWidget(
         new QLabel(StatusUiText("Font weight", "フォントの太さ"),
-                   appearance_box), 5, 0);
+                   appearance_box), 6, 0);
     move_from_grid(font_weight_layout, index, 1, appearance_box,
-                   appearance, 5, 1);
+                   appearance, 6, 1);
+#if defined(_WIN32) || defined(__APPLE__)
+    auto* preset_picker = new QComboBox(appearance_box);
+    preset_picker->setObjectName(prefix + "ColorPresetPicker");
+    preset_picker->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    preset_picker->setMinimumContentsLength(12);
+    preset_picker->setIconSize(QSize(42, 16));
+    preset_picker->addItem(StatusUiText("No preset applied", "プリセット未適用"), kThemePalettePreset);
+    preset_picker->addItem(StatusUiText("Custom colors", "カスタム"), kCustomPalettePreset);
+    preset_picker->setToolTip(StatusUiText(
+        "Loads the preset into editable custom colors. Other appearance settings stay unchanged.",
+        "プリセットの配色をカスタム配色に読み込みます。その他の外観設定は変わりません。"));
+    const auto& presets = renderer::candidate_appearance::kCandidateColorPresets;
+    for (int i = 0; i < static_cast<int>(std::size(presets)); ++i) {
+      const auto& preset = presets[i];
+      if (i == 13) preset_picker->insertSeparator(preset_picker->count());
+      QPixmap swatch(42, 16);
+      swatch.fill(RgbHexToQColor(preset.palette.background_color));
+      QPainter paint(&swatch);
+      paint.fillRect(14, 0, 14, 16,
+                     RgbHexToQColor(preset.palette.selected_background_color));
+      paint.fillRect(28, 0, 14, 16,
+                     RgbHexToQColor(preset.selection_color));
+      paint.setPen(RgbHexToQColor(preset.palette.border_color));
+      paint.drawRect(0, 0, 41, 15);
+      paint.end();
+      preset_picker->addItem(QIcon(swatch),
+                             StatusUiText(preset.english, preset.japanese), i);
+    }
+    appearance->addWidget(new QLabel(StatusUiText("Color presets", "配色プリセット"),
+                                      appearance_box), 1, 0);
+    appearance->addWidget(preset_picker, 1, 1);
+    QObject::connect(preset_picker, QOverload<int>::of(&QComboBox::activated),
+                     this, [this, prefix, preset_picker, index](int row) {
+      const QVariant data = preset_picker->itemData(row);
+      if (!data.isValid()) return;
+      const int id = data.toInt();
+      const auto& presets = renderer::candidate_appearance::kCandidateColorPresets;
+      if (id < 0 || id >= static_cast<int>(std::size(presets))) {
+        // The status entries are not load commands.
+        RefreshColorPresetPicker(this, prefix);
+        return;
+      }
+      const auto& colors = presets[id].palette;
+      // Set the entire palette before switching the mode, so repaint and
+      // the existing apply-button handlers always see the complete palette.
+      if (index == 2) {
+        SetRubyPaletteButtons(this, prefix,
+            {colors.background_color, colors.text_color, colors.border_color});
+      } else {
+        SetCandidatePaletteButtons(this, prefix, colors);
+        SetSelectionPaletteButton(this, prefix, presets[id].selection_color);
+      }
+      SetComboCurrentData(findChild<QComboBox*>(prefix + "ColorThemeComboBox"),
+                          config::Config::RENDERER_WINDOW_COLOR_CUSTOM);
+      UpdateRendererAppearanceControls();
+      EnableApplyButton();
+    });
+#endif  // _WIN32 || __APPLE__
     appearance->setColumnStretch(1, 1);
     editor_layout->addWidget(appearance_box);
+
+#if defined(_WIN32) || defined(__APPLE__)
+    if (index < 2) {
+      namespace appearance_metrics = renderer::candidate_appearance;
+      auto* presentation_box = new QGroupBox(
+          StatusUiText("Candidate presentation", "候補の表示スタイル"), editor);
+      auto* presentation_layout = new QGridLayout(presentation_box);
+      auto* spacing = new QSpinBox(presentation_box);
+      spacing->setObjectName(prefix + "SpacingAdjustmentSpinBox");
+      spacing->setRange(appearance_metrics::kMinSpacingAdjustment,
+                        appearance_metrics::kMaxSpacingAdjustment);
+#ifdef __APPLE__
+      spacing->setSuffix(QStringLiteral(" pt"));
+#else
+      spacing->setSuffix(QStringLiteral(" DIP"));
+#endif
+      spacing->setValue(0);
+      spacing->setToolTip(StatusUiText(
+          "Adjustment from the standard spacing, per side. Independent of font size.",
+          "標準の余白からの増減（片側）。横書きでは上下、縦書きでは左右の余白を調整します。"));
+      presentation_layout->addWidget(new QLabel(
+          StatusUiText("Spacing adjustment (0 = standard)", "候補間隔（0＝標準）"), presentation_box), 0, 0);
+      presentation_layout->addWidget(spacing, 0, 1, 1, 2);
+      auto* selection = new QComboBox(presentation_box);
+      selection->setObjectName(prefix + "SelectionStyleComboBox");
+      selection->addItem(StatusUiText("Background + accent", "背景＋アクセント"), 0);
+      selection->addItem(StatusUiText("Background only", "背景のみ"), 1);
+      selection->addItem(StatusUiText("Background + outline", "背景＋枠線"), 2);
+      presentation_layout->addWidget(new QLabel(
+          StatusUiText("Selection style", "選択スタイル"), presentation_box), 1, 0);
+      presentation_layout->addWidget(selection, 1, 1, 1, 2);
+      if (index == 0) {
+        auto* paging = new QComboBox(presentation_box);
+        paging->setObjectName(prefix + "PagingComboBox");
+        paging->addItem(StatusUiText("Continuous scrolling", "連続スクロール"), 0);
+        paging->addItem(StatusUiText("Fixed pages", "固定ページ"), 1);
+        paging->setToolTip(StatusUiText(
+            "The footer shows the candidate number or, for fixed pages, the page number.",
+            "下部に、連続スクロールでは候補番号、固定ページではページ番号を表示します。"));
+        auto* paging_label = new QLabel(
+            StatusUiText("Navigation", "候補の移動方式"), presentation_box);
+        paging_label->setBuddy(paging);
+        presentation_layout->addWidget(paging_label, 2, 0);
+        presentation_layout->addWidget(paging, 2, 1, 1, 2);
+
+        auto* margin = new QSpinBox(presentation_box);
+        margin->setObjectName(prefix + "ScrollMarginSpinBox");
+        margin->setRange(0, 4);
+        margin->setValue(CandidatePresentation::default_instance().scroll_margin());
+        margin->setToolTip(StatusUiText(
+            "Keep this many rows ahead of the selection when moving up or down. "
+            "At 0, scrolling starts only when the selection crosses the edge.",
+            "上下に移動するとき、進む方向に指定した行数の候補を先に表示します。"
+            "0 行では、選択が表示範囲を越えるとスクロールします。"));
+        auto* margin_label = new QLabel(
+            StatusUiText("Scroll margin (rows)", "スクロールマージン（行）"),
+            presentation_box);
+        margin_label->setBuddy(margin);
+        presentation_layout->addWidget(margin_label, 3, 0);
+        presentation_layout->addWidget(margin, 3, 1, 1, 2);
+        QObject::connect(paging, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                         this, [this, paging, margin_label, margin](int) {
+          const bool enabled = !paging->currentData().toBool();
+          margin_label->setEnabled(enabled);
+          margin->setEnabled(enabled);
+          EnableApplyButton();
+        });
+        QObject::connect(margin, QOverload<int>::of(&QSpinBox::valueChanged),
+                         this, [this](int) { EnableApplyButton(); });
+      }
+      presentation_layout->setColumnStretch(1, 1);
+      editor_layout->addWidget(presentation_box);
+      auto* color_theme = findChild<QComboBox*>(prefix + "ColorThemeComboBox");
+      CHECK(color_theme != nullptr);
+      QObject::connect(color_theme, QOverload<int>::of(&QComboBox::activated),
+                       this, [this, prefix, color_theme](int) {
+        if (GetComboCurrentData(color_theme, -1) ==
+            config::Config::RENDERER_WINDOW_COLOR_CUSTOM) {
+          if (auto* button = FindButton(this, prefix + "SelectionColorButton")) {
+            button->setProperty("selectionColorExplicit", true);
+          }
+        }
+      });
+      QObject::connect(spacing, QOverload<int>::of(&QSpinBox::valueChanged),
+                       this, [this](int) { EnableApplyButton(); });
+      const auto changed = [this, prefix](int) {
+        UpdateCandidatePresentationControls(this, prefix);
+        EnableApplyButton();
+      };
+      QObject::connect(selection, QOverload<int>::of(&QComboBox::currentIndexChanged), this, changed);
+      UpdateCandidatePresentationControls(this, prefix);
+    }
+#endif  // _WIN32 || __APPLE__
 
     auto* shadow_box = new QGroupBox(StatusUiText("Shadow", "影"), editor);
     auto* shadow_layout = new QGridLayout(shadow_box);
@@ -6248,6 +6969,8 @@ void ConfigDialog::ConvertFromProto(const config::Config &config) {
                space_character_form);
   SET_COMBOBOX(selectionShortcutModeComboBox, SelectionShortcut,
                selection_shortcut);
+  commitOnShortcutComboBox->setCurrentIndex(
+      config.commit_on_candidate_shortcut() ? 1 : 0);
   SET_COMBOBOX(numpadCharacterFormComboBox, NumpadCharacterForm,
                numpad_character_form);
   SET_COMBOBOX(keymapSettingComboBox, SessionKeymap, session_keymap);
@@ -6256,6 +6979,7 @@ void ConfigDialog::ConvertFromProto(const config::Config &config) {
   custom_roman_table_ = config.custom_roman_table();
   roman_table_preset_id_ = config.roman_table_preset_id();
   RefreshRomanPresetUi();
+  RefreshLogicalLayoutUi();
 
   // tab2
   SET_COMBOBOX(historyLearningLevelComboBox, HistoryLearningLevel,
@@ -6288,10 +7012,6 @@ void ConfigDialog::ConvertFromProto(const config::Config &config) {
   SET_CHECKBOX(autoSwitchCompositionMode, auto_switch_composition_mode);
   SET_CHECKBOX(enableEnglishExceptionsCheckBox,
                enable_english_input_exceptions);
-  english_input_exceptions_.clear();
-  for (const auto& entry : config.english_input_exceptions()) {
-    english_input_exceptions_.push_back(entry);
-  }
 
   zenz_live_correction_delay_msec_ = std::min(
       config.zenz_live_correction_delay_msec(), kMaxZenzLiveCorrectionDelayMsec);
@@ -6304,15 +7024,8 @@ void ConfigDialog::ConvertFromProto(const config::Config &config) {
   SET_CHECKBOX(showCandidateWindowOnInitialConversionCheckBox,
                show_candidate_window_on_initial_conversion);
 
-  const uint32_t live_conversion_delay_msec =
-      config.has_live_conversion_delay_msec()
-          ? config.live_conversion_delay_msec()
-          : kDefaultLiveConversionDelayMsec;
-  liveConversionDelaySpinBox->setValue(
-      static_cast<int>(
-          std::clamp(live_conversion_delay_msec,
-                     0u,
-                     kMaxLiveConversionDelayMsec)));
+  liveConversionDelaySpinBox->setValue(static_cast<int>(std::min<uint32_t>(
+      config.live_conversion_delay_msec(), liveConversionDelaySpinBox->maximum())));
 
   const uint32_t live_conversion_min_key_length =
       config.has_live_conversion_min_key_length()
@@ -6326,7 +7039,44 @@ void ConfigDialog::ConvertFromProto(const config::Config &config) {
 
   SET_CHECKBOX(showLiveConversionRubyWindow,
                show_live_conversion_ruby_window);
+  SET_CHECKBOX(liveBackspaceReadingCheckBox, use_live_backspace_reading);
+  SET_CHECKBOX(liveBackspaceResumeCheckBox,
+               resume_live_conversion_after_backspace);
+  liveBackspaceDelaySpinBox->setValue(static_cast<int>(std::min<uint32_t>(
+      config.live_backspace_delay_msec(), liveBackspaceDelaySpinBox->maximum())));
 
+#if defined(_WIN32) || (defined(__APPLE__) && TARGET_OS_OSX)
+  SET_CHECKBOX(mitsumeRankingCheckBox, use_mitsume_unified_ranking);
+#ifdef _WIN32
+  const QString directory = QCoreApplication::applicationDirPath();
+  const auto available = [&](const QString& model) {
+    const QString root = directory + "/mitsume/" + model + "/";
+    return QFileInfo::exists(directory + "/mozkey_mitsume_worker.exe") &&
+           QFileInfo::exists(root + "model.safetensors") &&
+           QFileInfo::exists(root + "config.json") &&
+           QFileInfo::exists(root + "vocab.json");
+  };
+  const bool nano = available("nano");
+  const bool medium = available("medium");
+#else
+  const bool nano = !mitsume::InstalledMacRuntime().worker.empty();
+  const bool medium = !mitsume::InstalledMacRuntime(/*medium=*/true).worker.empty();
+#endif
+  // Preserve a saved choice across package changes. Show missing Medium only
+  // to let its user switch back to Nano, never select it automatically.
+  const bool selected = config.mitsume_model() == config::Config::MITSUME_MEDIUM;
+  mitsumeRankingCheckBox->setVisible(nano || config.use_mitsume_unified_ranking());
+  mitsumeModelComboBox->setVisible(nano && (medium || selected));
+  mitsumeModelComboBox->setItemText(
+      1, TrConfigDialog(medium ? "Medium (higher accuracy)" : "Medium (not installed)"));
+  if (auto* model = qobject_cast<QStandardItemModel*>(mitsumeModelComboBox->model())) {
+    model->item(1)->setEnabled(medium);
+  }
+  mitsumeModelComboBox->setCurrentIndex(selected ? 1 : 0);
+#else
+  mitsumeRankingCheckBox->hide();
+  mitsumeModelComboBox->hide();
+#endif
   SET_CHECKBOX(zenzLiveCorrectionCheckBox, use_zenz_live_correction);
   SET_CHECKBOX(zenzStrictReadingPreservationCheckBox,
                use_zenz_strict_reading_preservation);
@@ -6463,6 +7213,7 @@ void ConfigDialog::ConvertFromProto(const config::Config &config) {
 
   SET_CHECKBOX(useModeIndicator, use_mode_indicator);
 #ifdef _WIN32
+  SET_CHECKBOX(use_mode_indicator_on_focus_, use_mode_indicator_on_focus);
   SetComboCurrentData(
       modeIndicatorThemeComboBox,
       static_cast<int>(config.windows_mode_indicator_theme()));
@@ -6668,6 +7419,8 @@ void ConfigDialog::ConvertToProto(config::Config *config) const {
                space_character_form);
   GET_COMBOBOX(selectionShortcutModeComboBox, SelectionShortcut,
                selection_shortcut);
+  config->set_commit_on_candidate_shortcut(
+      commitOnShortcutComboBox->currentIndex() == 1);
   GET_COMBOBOX(numpadCharacterFormComboBox, NumpadCharacterForm,
                numpad_character_form);
   GET_COMBOBOX(keymapSettingComboBox, SessionKeymap, session_keymap);
@@ -6714,10 +7467,6 @@ void ConfigDialog::ConvertToProto(config::Config *config) const {
   GET_CHECKBOX(autoSwitchCompositionMode, auto_switch_composition_mode);
   GET_CHECKBOX(enableEnglishExceptionsCheckBox,
                enable_english_input_exceptions);
-  config->clear_english_input_exceptions();
-  for (const auto& entry : english_input_exceptions_) {
-    *config->add_english_input_exceptions() = entry;
-  }
 
   GET_CHECKBOX(liveConversionCheckBox, use_live_conversion);
   GET_CHECKBOX(showCandidateWindowOnInitialConversionCheckBox,
@@ -6728,7 +7477,24 @@ void ConfigDialog::ConvertToProto(config::Config *config) const {
       static_cast<uint32_t>(liveConversionMinKeyLengthSpinBox->value()));
   GET_CHECKBOX(showLiveConversionRubyWindow,
                show_live_conversion_ruby_window);
+  GET_CHECKBOX(liveBackspaceReadingCheckBox, use_live_backspace_reading);
+  GET_CHECKBOX(liveBackspaceResumeCheckBox,
+               resume_live_conversion_after_backspace);
+  config->set_live_backspace_delay_msec(
+      static_cast<uint32_t>(liveBackspaceDelaySpinBox->value()));
 
+#if defined(_WIN32) || (defined(__APPLE__) && TARGET_OS_OSX)
+  // Off is an explicit preference. A hidden control in a normal build
+  // must leave the original field (including absence) alone.
+  if (!mitsumeRankingCheckBox->isHidden()) {
+    GET_CHECKBOX(mitsumeRankingCheckBox, use_mitsume_unified_ranking);
+    if (!mitsumeModelComboBox->isHidden()) {
+      config->set_mitsume_model(mitsumeModelComboBox->currentIndex() == 1
+                                    ? config::Config::MITSUME_MEDIUM
+                                    : config::Config::MITSUME_NANO);
+    }
+  }
+#endif
   GET_CHECKBOX(zenzLiveCorrectionCheckBox, use_zenz_live_correction);
   GET_CHECKBOX(zenzStrictReadingPreservationCheckBox,
                use_zenz_strict_reading_preservation);
@@ -6786,6 +7552,7 @@ void ConfigDialog::ConvertToProto(config::Config *config) const {
 
   GET_CHECKBOX(useModeIndicator, use_mode_indicator);
 #ifdef _WIN32
+  GET_CHECKBOX(use_mode_indicator_on_focus_, use_mode_indicator_on_focus);
   config->set_windows_mode_indicator_theme(
       static_cast<config::Config::WindowsModeIndicatorTheme>(
           GetComboCurrentData(
@@ -7233,6 +8000,12 @@ void ConfigDialog::ConvertRendererAppearanceFromProto(
       config.suggest_window_custom_color_palette());
   SetRubyPaletteButtonsFromProto(this, QStringLiteral("rubyWindow"),
                                  config.ruby_window_custom_color_palette());
+#if defined(_WIN32) || defined(__APPLE__)
+  LoadCandidatePresentation(this, QStringLiteral("candidateWindow"),
+                            config.candidate_window_presentation());
+  LoadCandidatePresentation(this, QStringLiteral("suggestWindow"),
+                            config.suggest_window_presentation());
+#endif  // _WIN32 || __APPLE__
 
   if (QSpinBox* spin = FindSpinBox(this, "candidateWindowSizePercentSpinBox")) {
     spin->setValue(static_cast<int>(
@@ -7359,6 +8132,16 @@ void ConfigDialog::ConvertRendererAppearanceFromProto(
 
 void ConfigDialog::ConvertRendererAppearanceToProto(
     config::Config *config) const {
+#if defined(_WIN32) || defined(__APPLE__)
+  const auto candidate = ReadCandidatePresentation(this, QStringLiteral("candidateWindow"));
+  const auto suggestion = ReadCandidatePresentation(this, QStringLiteral("suggestWindow"));
+  if (config->has_candidate_window_presentation() || candidate.ByteSizeLong() != 0) {
+    SaveCandidatePresentation(candidate, config->mutable_candidate_window_presentation());
+  }
+  if (config->has_suggest_window_presentation() || suggestion.ByteSizeLong() != 0) {
+    SaveCandidatePresentation(suggestion, config->mutable_suggest_window_presentation());
+  }
+#endif  // _WIN32 || __APPLE__
 #if !defined(_WIN32) && !defined(__APPLE__)
   const int candidate_theme = GetComboCurrentData(
       FindComboBox(this, "candidateWindowColorThemeComboBox"),
@@ -7696,6 +8479,10 @@ void ConfigDialog::ResetRendererAppearanceControls() {
   SetCandidatePaletteButtons(this, QStringLiteral("suggestWindow"),
                              kLightCandidatePalette);
   SetRubyPaletteButtons(this, QStringLiteral("rubyWindow"), kLightRubyPalette);
+#if defined(_WIN32) || defined(__APPLE__)
+  LoadCandidatePresentation(this, QStringLiteral("candidateWindow"), CandidatePresentation());
+  LoadCandidatePresentation(this, QStringLiteral("suggestWindow"), CandidatePresentation());
+#endif  // _WIN32 || __APPLE__
 
   if (QSpinBox* spin = FindSpinBox(this, "candidateWindowSizePercentSpinBox")) {
     spin->setValue(100);
@@ -7715,13 +8502,13 @@ void ConfigDialog::ResetRendererAppearanceControls() {
                       kDefaultRendererFontWeight);
 
   if (QSpinBox* spin = FindSpinBox(this, "candidateWindowCornerRadiusSpinBox")) {
-    spin->setValue(6);
+    spin->setValue(config::Config::default_instance().candidate_window_custom_corner_radius());
   }
   if (QSpinBox* spin = FindSpinBox(this, "suggestWindowCornerRadiusSpinBox")) {
-    spin->setValue(6);
+    spin->setValue(config::Config::default_instance().suggest_window_custom_corner_radius());
   }
   if (QSpinBox* spin = FindSpinBox(this, "rubyWindowCornerRadiusSpinBox")) {
-    spin->setValue(9);
+    spin->setValue(config::Config::default_instance().ruby_window_custom_corner_radius());
   }
 
   if (QSpinBox* spin = FindSpinBox(this, "candidateWindowOpacityPercentSpinBox")) {
@@ -7739,7 +8526,7 @@ void ConfigDialog::ResetRendererAppearanceControls() {
   }
   if (QSpinBox* spin =
           FindSpinBox(this, "rubyWindowVerticalPaddingSpinBox")) {
-    spin->setValue(6);
+    spin->setValue(config::Config::default_instance().ruby_window_vertical_padding());
   }
   if (QSpinBox* spin = FindSpinBox(this, "rubyWindowCompositionGapSpinBox")) {
     spin->setValue(4);
@@ -7866,6 +8653,12 @@ void ConfigDialog::SelectRendererAppearanceColor() {
     return;
   }
   SetColorButton(button, QColorToRgbHex(selected_color));
+#if defined(_WIN32) || defined(__APPLE__)
+  if (button->objectName().endsWith(QStringLiteral("SelectionColorButton"))) {
+    button->setProperty("selectionColorExplicit", true);
+  }
+#endif  // _WIN32 || __APPLE__
+  UpdateRendererAppearanceControls();
   UpdateConversionStatusPreview();
   if (QWidget* preview = findChild<QWidget*>("modeIndicatorLivePreview")) {
     preview->repaint();
@@ -7883,7 +8676,11 @@ void ConfigDialog::LoadRendererLightAppearance() {
     SetRubyPaletteButtons(this, target, kLightRubyPalette);
   } else {
     SetCandidatePaletteButtons(this, target, kLightCandidatePalette);
+#if defined(_WIN32) || defined(__APPLE__)
+    SetSelectionPaletteButton(this, target, kLightCandidatePalette.selected_border_color);
+#endif  // _WIN32 || __APPLE__
   }
+  UpdateRendererAppearanceControls();
   EnableApplyButton();
 }
 
@@ -7897,7 +8694,11 @@ void ConfigDialog::LoadRendererDarkAppearance() {
     SetRubyPaletteButtons(this, target, kDarkRubyPalette);
   } else {
     SetCandidatePaletteButtons(this, target, kDarkCandidatePalette);
+#if defined(_WIN32) || defined(__APPLE__)
+    SetSelectionPaletteButton(this, target, kDarkCandidatePalette.selected_border_color);
+#endif  // _WIN32 || __APPLE__
   }
+  UpdateRendererAppearanceControls();
   EnableApplyButton();
 }
 
@@ -7917,7 +8718,13 @@ void ConfigDialog::LoadRendererCandidateAppearance() {
          candidate_palette.border_color});
   } else {
     SetCandidatePaletteButtons(this, target, candidate_palette);
+#if defined(_WIN32) || defined(__APPLE__)
+    SetSelectionPaletteButton(this, target, GetColorButtonRgb(
+        FindButton(this, QStringLiteral("candidateWindowSelectionColorButton")),
+        candidate_palette.selected_border_color));
+#endif  // _WIN32 || __APPLE__
   }
+  UpdateRendererAppearanceControls();
   EnableApplyButton();
 }
 
@@ -7954,6 +8761,16 @@ void ConfigDialog::UpdateRendererAppearanceControls() {
       QStringLiteral("rubyWindow"),
       GetComboCurrentData(FindComboBox(this, "rubyWindowColorThemeComboBox"),
                           custom_color) == custom_color);
+
+#if defined(_WIN32) || defined(__APPLE__)
+  UpdateCandidatePresentationControls(this, QStringLiteral("candidateWindow"));
+  UpdateCandidatePresentationControls(this, QStringLiteral("suggestWindow"));
+#endif  // _WIN32 || __APPLE__
+#if defined(_WIN32) || defined(__APPLE__)
+  RefreshColorPresetPicker(this, QStringLiteral("candidateWindow"));
+  RefreshColorPresetPicker(this, QStringLiteral("suggestWindow"));
+  RefreshColorPresetPicker(this, QStringLiteral("rubyWindow"));
+#endif  // _WIN32 || __APPLE__
 
   auto update_shadow_angle_enabled = [&](const char* distance_name,
                                          const char* angle_name) {
@@ -8013,6 +8830,9 @@ void ConfigDialog::clicked(QAbstractButton *button) {
       Update();
       break;
     case QDialogButtonBox::RejectRole:
+#if defined(_WIN32) || defined(__APPLE__)
+      if (typing_sound_discard_) typing_sound_discard_();
+#endif  // _WIN32 || __APPLE__
       QWidget::close();
       break;
     default:
@@ -8127,922 +8947,11 @@ void ConfigDialog::EditKeymap() {
   }
 }
 
-namespace {
-using EnglishEntry = config::Config::EnglishInputException;
-using EnglishRules = composer::EnglishInputExceptions;
-
-// The settings table is hosted by its own QDialog, outside the parent
-// ConfigDialog's event filter.  Leave wheel input to the table's scroll area
-// instead of silently switching AUTO_ASCII / CANDIDATE_ONLY.
-class EnglishBehaviorComboBox final : public QComboBox {
- public:
-  using QComboBox::QComboBox;
-
- protected:
-  void wheelEvent(QWheelEvent* event) override { event->ignore(); }
-};
-
-// Qt::UserRole is the currently managed ID (empty for a custom row).  Keep
-// the original system specification separately so that reverting an edit
-// within this dialog can restore the system-managed state without ever
-// adopting an unrelated custom/imported row automatically.
-constexpr int kEnglishOriginalPresetRole = Qt::UserRole + 1;
-
-bool SameEnglishRuleContent(const EnglishEntry& a, const EnglishEntry& b) {
-  return a.input() == b.input() && a.preferred() == b.preferred() &&
-         a.behavior() == b.behavior() && a.enabled() == b.enabled();
-}
-
-void ShowEnglishExceptionsInfo(QWidget* parent) {
-  QDialog info(parent);
-  info.setWindowTitle(QString::fromUtf8("英字表記辞書について"));
-  info.resize(780, 610);
-  auto* layout = new QVBoxLayout(&info);
-  auto* guidance = new QLabel(QString::fromUtf8(
-      "Mozkey の英字表記辞書は、ローマ字入力中の特定の打鍵列を、"
-      "ユーザーが指定した英字表記に結びつける機能です。\n\n"
-      "英語と日本語のローマ字入力を完全に自動判別する機能ではありません。"
-      "人名、一般的な日本語、独自のローマ字テーブルとの衝突もあり得ます。\n\n"
-      "［自動英字化］は指定表記を優先し、［候補のみ］は候補として提示します。"
-      "短い略語や日本語の途中入力になり得る単語では［候補のみ］が無難です。\n\n"
-      "推奨語彙の自動更新を OFF にすると、バージョン更新時に管理語彙は"
-      "自動で増減しません。編集・削除したシステム語彙も勝手に元へ戻しません。\n\n"
-      "英語表記は多く登録すればよいわけではありません。"
-      "日本語のローマ字入力や独自の入力ルールと衝突すると、誤変換が増える"
-      "可能性があります。普段よく使う分野の単語を中心に登録してください。\n\n"
-      "TSV は UTF-8、4列の input / preferred / mode / enabled。"
-      "JSON は schema_version=1 と rules 配列を指定します。"
-      "インポートした規則はすべてカスタム語として管理します。"), &info);
-  guidance->setWordWrap(true);
-  guidance->setTextInteractionFlags(Qt::TextSelectableByMouse);
-  layout->addWidget(guidance);
-  auto* ai_intro = new QLabel(QString::fromUtf8(
-      "自分がよく使う分野の英語表記をまとめて登録したい場合は、"
-      "AI に辞書ファイルを作らせることもできます。"
-      "次のプロンプトをコピーして対象分野を変更し、生成された規則を"
-      "確認してからインポートしてください。"), &info);
-  ai_intro->setWordWrap(true);
-  layout->addWidget(ai_intro);
-  auto* prompt = new QPlainTextEdit(&info);
-  prompt->setReadOnly(true);
-  prompt->setPlainText(QString::fromUtf8(R"MOZKEYAI(
-Mozkey の英字表記辞書にインポートできる TSV ファイルを作成してください。
-日本語のローマ字入力と英語表記の完全な自動判定はできません。
-短い略語・日本語入力の途中と衝突する語は必ず candidate としてください。
-UTF-8 TSV、先頭行は次の4列を実際のタブで区切ってください。
-input	preferred	mode	enabled
-- input: 小文字 ASCII 英字 a-z、2～64文字。重複禁止。
-- preferred: 空白を含まない印字可能 ASCII、1～128文字。
-- mode: auto または candidate。迷えば candidate。
-- enabled: true または false。
-- 入力と表記は正式な綴りを確認し、捏造しない。
-- Markdown のコードブロックや説明は付けず TSV のみを出力。
-- 4096件以下。
-例（別々の行です）:
-github	GitHub	auto	true
-ios	iOS	candidate	true
-対象分野: 【普段よく使う分野に書き換える。例：医学、統計、ソフトウェア開発】
-必要な語だけを30～100語程度。数合わせで増やさない。
-日本語のローマ字入力との衝突が大きい語は登録せず、迷う語は candidate にする。
-)MOZKEYAI"));
-  // Convert the human-readable escape sequences in the example into tabs.
-  prompt->setPlainText(prompt->toPlainText().replace(
-      QStringLiteral("\\t"), QStringLiteral("\t")));
-  layout->addWidget(prompt);
-  auto* controls = new QDialogButtonBox(QDialogButtonBox::Close, &info);
-  auto* copy_prompt = controls->addButton(
-      QString::fromUtf8("AI用プロンプトをコピー"), QDialogButtonBox::ActionRole);
-  QObject::connect(copy_prompt, &QPushButton::clicked, &info,
-                   [prompt]() {
-    if (auto* clipboard = QGuiApplication::clipboard()) {
-      clipboard->setText(prompt->toPlainText());
-    }
-  });
-  QObject::connect(controls, &QDialogButtonBox::rejected,
-                   &info, &QDialog::reject);
-  layout->addWidget(controls);
-  info.exec();
-}
-
-// Conservative, editable presets for new profiles and explicit import into
-// existing profiles. Avoid common romaji syllables and sentence-like strings.
-
-void UpdateEnglishRowManagement(QTableWidget* table, int row) {
-  if (row < 0 || row >= table->rowCount()) return;
-  auto* input = table->item(row, 0);
-  auto* origin = table->item(row, 4);
-  if (!input || !origin) return;
-  const QVariantMap original =
-      input->data(kEnglishOriginalPresetRole).toMap();
-  const QString original_id = original.value(QStringLiteral("id")).toString();
-  if (original_id.isEmpty()) return;  // Never adopt ordinary custom rows.
-  const auto* preferred = table->item(row, 1);
-  const auto* enabled = table->item(row, 3);
-  const auto* mode = qobject_cast<QComboBox*>(table->cellWidget(row, 2));
-  if (!preferred || !enabled || !mode) return;
-
-  // A user may edit a field and then undo it, even after a table sort.
-  const bool matches_original =
-      input->text() == original.value(QStringLiteral("input")).toString() &&
-      preferred->text() == original.value(QStringLiteral("preferred")).toString() &&
-      mode->currentIndex() == original.value(QStringLiteral("mode")).toInt() &&
-      (enabled->checkState() == Qt::Checked) ==
-          original.value(QStringLiteral("enabled")).toBool();
-  bool matches_catalog = false;
-  for (const auto& preset :
-       config::ConfigHandler::RecommendedEnglishInputExceptions()) {
-    if (preset.system_preset_id() != original_id.toStdString()) continue;
-    matches_catalog =
-        input->text().toStdString() == preset.input() &&
-        preferred->text().toStdString() == preset.preferred() &&
-        (mode->currentIndex() == 1) ==
-            (preset.behavior() == EnglishEntry::CANDIDATE_ONLY) &&
-        (enabled->checkState() == Qt::Checked) == preset.enabled();
-    break;
-  }
-  const bool managed = matches_original || matches_catalog;
-  const QSignalBlocker blocker(table);
-  input->setData(Qt::UserRole, managed ? original_id : QString());
-  origin->setText(managed ? QString::fromUtf8("システム")
-                          : QString::fromUtf8("カスタム"));
-}
-
-void InsertEnglishExceptionRow(QTableWidget* table, const EnglishEntry& rule,
-                               int row) {
-  table->insertRow(row);
-  auto* input_item = new QTableWidgetItem(QString::fromStdString(rule.input()));
-  input_item->setData(Qt::UserRole,
-                      QString::fromStdString(rule.system_preset_id()));
-  if (!rule.system_preset_id().empty()) {
-    QVariantMap original;
-    original.insert(QStringLiteral("id"),
-                    QString::fromStdString(rule.system_preset_id()));
-    original.insert(QStringLiteral("input"),
-                    QString::fromStdString(rule.input()));
-    original.insert(QStringLiteral("preferred"),
-                    QString::fromStdString(rule.preferred()));
-    original.insert(QStringLiteral("mode"),
-                    rule.behavior() == EnglishEntry::CANDIDATE_ONLY ? 1 : 0);
-    original.insert(QStringLiteral("enabled"), rule.enabled());
-    input_item->setData(kEnglishOriginalPresetRole, original);
-  }
-  table->setItem(row, 0, input_item);
-  table->setItem(row, 1,
-                 new QTableWidgetItem(QString::fromStdString(rule.preferred())));
-  auto* mode = new EnglishBehaviorComboBox(table);
-  mode->addItem(QString::fromUtf8("自動英字化"));
-  mode->addItem(QString::fromUtf8("候補のみ"));
-  mode->setCurrentIndex(rule.behavior() == EnglishEntry::CANDIDATE_ONLY ? 1 : 0);
-  table->setCellWidget(row, 2, mode);
-  QObject::connect(mode, QOverload<int>::of(&QComboBox::currentIndexChanged),
-                   table, [table, mode](int) {
-    for (int i = 0; i < table->rowCount(); ++i) {
-      if (table->cellWidget(i, 2) == mode) {
-        UpdateEnglishRowManagement(table, i);
-        break;
-      }
-    }
-  });
-  auto* enabled = new QTableWidgetItem();
-  enabled->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable |
-                    Qt::ItemIsUserCheckable);
-  enabled->setCheckState(rule.enabled() ? Qt::Checked : Qt::Unchecked);
-  table->setItem(row, 3, enabled);
-  auto* origin = new QTableWidgetItem(
-      QString::fromUtf8(rule.has_system_preset_id() &&
-                                !rule.system_preset_id().empty()
-                            ? "システム" : "カスタム"));
-  origin->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
-  table->setItem(row, 4, origin);
-}
-
-void AddEnglishExceptionRow(QTableWidget* table, const EnglishEntry& rule) {
-  InsertEnglishExceptionRow(table, rule, table->rowCount());
-}
-
-// Keep incomplete edits intact when sorting the view. Validation belongs to
-// ReadEnglishExceptionRows, at import/export and dialog acceptance only.
-struct EnglishTableRowState {
-  QString input;
-  QString preferred;
-  int behavior = 0;
-  bool enabled = true;
-  QString system_preset_id;
-  QVariantMap original_system_preset;
-};
-
-std::vector<EnglishTableRowState> CaptureEnglishTableRows(
-    QTableWidget* table) {
-  std::vector<EnglishTableRowState> rows;
-  rows.reserve(table->rowCount());
-  for (int row = 0; row < table->rowCount(); ++row) {
-    const auto* input = table->item(row, 0);
-    const auto* preferred = table->item(row, 1);
-    const auto* enabled = table->item(row, 3);
-    auto* mode = qobject_cast<QComboBox*>(table->cellWidget(row, 2));
-    EnglishTableRowState state;
-    if (input) {
-      state.input = input->text();
-      state.system_preset_id = input->data(Qt::UserRole).toString();
-      state.original_system_preset =
-          input->data(kEnglishOriginalPresetRole).toMap();
-    }
-    if (preferred) state.preferred = preferred->text();
-    if (mode) state.behavior = mode->currentIndex();
-    if (enabled) state.enabled = enabled->checkState() == Qt::Checked;
-    rows.push_back(std::move(state));
-  }
-  return rows;
-}
-
-void RestoreEnglishTableRows(QTableWidget* table,
-                             const std::vector<EnglishTableRowState>& rows) {
-  QSignalBlocker blocker(table);
-  table->setRowCount(0);
-  for (const auto& state : rows) {
-    EnglishEntry rule;
-    rule.set_input(state.input.toStdString());
-    rule.set_preferred(state.preferred.toStdString());
-    rule.set_behavior(state.behavior == 1 ? EnglishEntry::CANDIDATE_ONLY
-                                         : EnglishEntry::AUTO_ASCII);
-    rule.set_enabled(state.enabled);
-    if (!state.system_preset_id.isEmpty()) {
-      rule.set_system_preset_id(state.system_preset_id.toStdString());
-    }
-    AddEnglishExceptionRow(table, rule);
-    if (auto* input = table->item(table->rowCount() - 1, 0)) {
-      input->setData(kEnglishOriginalPresetRole,
-                     state.original_system_preset);
-    }
-  }
-}
-
-std::vector<int> SelectedVisibleEnglishRows(QTableWidget* table) {
-  std::vector<int> rows;
-  for (const QModelIndex& index : table->selectionModel()->selectedRows()) {
-    if (!table->isRowHidden(index.row())) rows.push_back(index.row());
-  }
-  std::sort(rows.rbegin(), rows.rend());
-  rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
-  return rows;
-}
-
-bool ReadEnglishExceptionRows(QTableWidget* table,
-                              std::vector<EnglishEntry>* out,
-                              QString* error) {
-  out->clear();
-  std::map<std::string, int> seen;
-  if (table->rowCount() > 4096) {
-    *error = QString::fromUtf8("登録数の上限は4096件です。");
-    return false;
-  }
-  for (int row = 0; row < table->rowCount(); ++row) {
-    const auto* input = table->item(row, 0);
-    const auto* preferred = table->item(row, 1);
-    const auto* enabled = table->item(row, 3);
-    auto* mode = qobject_cast<QComboBox*>(table->cellWidget(row, 2));
-    if (!input || !preferred || !enabled || !mode) {
-      *error = QString::fromUtf8("行%1の内容が不完全です。").arg(row + 1);
-      return false;
-    }
-    EnglishEntry rule;
-    rule.set_input(input->text().trimmed().toStdString());
-    rule.set_preferred(preferred->text().trimmed().toStdString());
-    rule.set_behavior(mode->currentIndex() == 1
-                          ? EnglishEntry::CANDIDATE_ONLY
-                          : EnglishEntry::AUTO_ASCII);
-    rule.set_enabled(enabled->checkState() == Qt::Checked);
-    const QString preset_id = input->data(Qt::UserRole).toString();
-    if (!preset_id.isEmpty()) {
-      rule.set_system_preset_id(preset_id.toStdString());
-    }
-    if (!EnglishRules::IsValidEntry(rule)) {
-      *error = QString::fromUtf8(
-          "行%1が無効です。入力は小文字a-zの2～64文字、表記は空白を含まないASCIIの1～128文字です。")
-                   .arg(row + 1);
-      return false;
-    }
-    if (!seen.emplace(rule.input(), row).second) {
-      *error = QString::fromUtf8("入力「%1」が重複しています。")
-                   .arg(QString::fromStdString(rule.input()));
-      return false;
-    }
-    out->push_back(std::move(rule));
-  }
-  return true;
-}
-
-bool LoadEnglishExceptionFile(const QByteArray& bytes, bool json,
-                              std::vector<EnglishEntry>* out,
-                              QString* error) {
-  out->clear();
-  if (bytes.size() > 2 * 1024 * 1024) {
-    *error = QString::fromUtf8("ファイルが2MiBを超えています。");
-    return false;
-  }
-  if (json) {
-    QJsonParseError parse_error;
-    const QJsonDocument doc = QJsonDocument::fromJson(bytes, &parse_error);
-    if (parse_error.error != QJsonParseError::NoError || !doc.isObject()) {
-      *error = QString::fromUtf8("JSON形式に誤りがあります。");
-      return false;
-    }
-    const QJsonObject root = doc.object();
-    if (root.value(QStringLiteral("schema_version")).toInt(-1) != 1 ||
-        !root.value(QStringLiteral("rules")).isArray()) {
-      *error = QString::fromUtf8("未対応のJSONスキーマです。");
-      return false;
-    }
-    const QJsonArray rules = root.value(QStringLiteral("rules")).toArray();
-    for (const QJsonValue value : rules) {
-      if (!value.isObject()) {
-        *error = QString::fromUtf8("JSONのrulesにはオブジェクトのみ指定できます。");
-        return false;
-      }
-      const QJsonObject obj = value.toObject();
-      if (!obj.value(QStringLiteral("input")).isString() ||
-          !obj.value(QStringLiteral("preferred")).isString() ||
-          !obj.value(QStringLiteral("mode")).isString() ||
-          !obj.value(QStringLiteral("enabled")).isBool()) {
-        *error = QString::fromUtf8("JSONに必須項目がありません。");
-        return false;
-      }
-      const QString mode = obj.value(QStringLiteral("mode")).toString();
-      if (mode != QStringLiteral("auto") &&
-          mode != QStringLiteral("candidate")) {
-        *error = QString::fromUtf8("不明な動作モードです。");
-        return false;
-      }
-      EnglishEntry rule;
-      rule.set_input(obj.value(QStringLiteral("input")).toString().toStdString());
-      rule.set_preferred(obj.value(QStringLiteral("preferred")).toString().toStdString());
-      rule.set_behavior(mode == QStringLiteral("candidate")
-                            ? EnglishEntry::CANDIDATE_ONLY
-                            : EnglishEntry::AUTO_ASCII);
-      rule.set_enabled(obj.value(QStringLiteral("enabled")).toBool());
-      out->push_back(std::move(rule));
-    }
-  } else {
-    QString text = QString::fromUtf8(bytes);
-    if (text.startsWith(QChar(0xfeff))) text.remove(0, 1);
-    const QStringList lines = text.split(QChar('\n'));
-    if (lines.isEmpty() || lines.first().trimmed() !=
-          QStringLiteral("input\tpreferred\tmode\tenabled")) {
-      *error = QString::fromUtf8("TSVの先頭行は input / preferred / mode / enabled です。");
-      return false;
-    }
-    for (int i = 1; i < lines.size(); ++i) {
-      const QString line = lines.at(i).endsWith(QChar('\r'))
-                               ? lines.at(i).left(lines.at(i).size() - 1)
-                               : lines.at(i);
-      if (line.isEmpty()) continue;
-      const QStringList fields = line.split(QChar('\t'));
-      if (fields.size() != 4 ||
-          (fields[2] != QStringLiteral("auto") &&
-           fields[2] != QStringLiteral("candidate")) ||
-          (fields[3] != QStringLiteral("true") &&
-           fields[3] != QStringLiteral("false"))) {
-        *error = QString::fromUtf8("TSVの%1行目が不正です。").arg(i + 1);
-        return false;
-      }
-      EnglishEntry rule;
-      rule.set_input(fields[0].toStdString());
-      rule.set_preferred(fields[1].toStdString());
-      rule.set_behavior(fields[2] == QStringLiteral("auto")
-                            ? EnglishEntry::AUTO_ASCII
-                            : EnglishEntry::CANDIDATE_ONLY);
-      rule.set_enabled(fields[3] == QStringLiteral("true"));
-      out->push_back(std::move(rule));
-    }
-  }
-  std::map<std::string, bool> seen;
-  if (out->size() > 4096) {
-    *error = QString::fromUtf8("登録数の上限は4096件です。");
-    return false;
-  }
-  for (const auto& rule : *out) {
-    if (!EnglishRules::IsValidEntry(rule) ||
-        !seen.emplace(rule.input(), true).second) {
-      *error = QString::fromUtf8("無効または重複した登録があります: %1")
-                   .arg(QString::fromStdString(rule.input()));
-      return false;
-    }
-  }
-  return true;
-}
-
-QByteArray ExportEnglishExceptionFile(const std::vector<EnglishEntry>& rows,
-                                      bool json) {
-  if (json) {
-    QJsonArray array;
-    for (const auto& rule : rows) {
-      QJsonObject item;
-      item.insert(QStringLiteral("input"),
-                  QString::fromStdString(rule.input()));
-      item.insert(QStringLiteral("preferred"),
-                  QString::fromStdString(rule.preferred()));
-      item.insert(QStringLiteral("mode"),
-                  rule.behavior() == EnglishEntry::CANDIDATE_ONLY
-                      ? QStringLiteral("candidate") : QStringLiteral("auto"));
-      item.insert(QStringLiteral("enabled"), rule.enabled());
-      array.append(item);
-    }
-    QJsonObject root;
-    root.insert(QStringLiteral("schema_version"), 1);
-    root.insert(QStringLiteral("rules"), array);
-    return QJsonDocument(root).toJson(QJsonDocument::Indented);
-  }
-  QByteArray bytes("input\tpreferred\tmode\tenabled\n");
-  for (const auto& rule : rows) {
-    bytes.append(QByteArray::fromStdString(rule.input()) + '\t' +
-                 QByteArray::fromStdString(rule.preferred()) + '\t' +
-                 (rule.behavior() == EnglishEntry::CANDIDATE_ONLY
-                      ? "candidate" : "auto") + '\t' +
-                 (rule.enabled() ? "true" : "false") + '\n');
-  }
-  return bytes;
-}
-}  // namespace
-
 void ConfigDialog::EditEnglishInputExceptions() {
-  QDialog dialog(this);
-  dialog.setWindowTitle(QString::fromUtf8("英字表記辞書の管理"));
-  dialog.resize(880, 550);
-  auto* layout = new QVBoxLayout(&dialog);
-  auto* explanation = new QLabel(
-      QString::fromUtf8("登録した小文字の打鍵列に対して優先表記を指定します。"
-                        "新規追加は［自動英字化］です。"
-                        "後続の英字で別の単語になる場合は［候補のみ］も選べます。"
-                        "Ctrl / Shift で複数行選択、列見出しで並び替えができます。"),
-      &dialog);
-  explanation->setWordWrap(true);
-  layout->addWidget(explanation);
-  auto* help_row = new QHBoxLayout();
-  auto* save_hint = new QLabel(
-      QString::fromUtf8("設定を保存するには親画面で［適用］を押してください。"),
-      &dialog);
-  help_row->addWidget(save_hint, 1);
-  auto* details = new QPushButton(QString::fromUtf8("詳しく"), &dialog);
-  help_row->addWidget(details);
-  layout->addLayout(help_row);
-  QObject::connect(details, &QPushButton::clicked, &dialog,
-                   [&dialog]() { ShowEnglishExceptionsInfo(&dialog); });
-  auto* table = new QTableWidget(0, 5, &dialog);
-  table->setHorizontalHeaderLabels({QString::fromUtf8("入力"),
-                                    QString::fromUtf8("優先表記"),
-                                    QString::fromUtf8("動作"),
-                                    QString::fromUtf8("有効"),
-                                    QString::fromUtf8("管理区分")});
-  table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
-  table->setSelectionBehavior(QAbstractItemView::SelectRows);
-  table->setSelectionMode(QAbstractItemView::ExtendedSelection);
-  table->setContextMenuPolicy(Qt::CustomContextMenu);
-  for (const auto& entry : english_input_exceptions_) {
-    AddEnglishExceptionRow(table, entry);
+  if (!client_->LaunchTool("english_spelling_dictionary", "")) {
+    QMessageBox::warning(this, windowTitle(),
+                         QStringLiteral("英字表記辞書を起動できませんでした。"));
   }
-  auto* search_row = new QHBoxLayout();
-  auto* search = new QLineEdit(&dialog);
-  search->setPlaceholderText(
-      QString::fromUtf8("入力・優先表記を検索（大文字小文字を区別しません）"));
-  search->setClearButtonEnabled(true);
-  search_row->addWidget(search);
-  auto* search_count = new QLabel(&dialog);
-  search_row->addWidget(search_count);
-  layout->addLayout(search_row);
-  layout->addWidget(table);
-  auto* auto_update = new QCheckBox(
-      QString::fromUtf8("推奨語彙をバージョン更新時に自動更新する"), &dialog);
-  auto_update->setChecked(base_config_.auto_update_english_presets());
-  auto_update->setToolTip(QString::fromUtf8(
-      "システム管理行のみを更新します。自分で変更・削除した規則は復元しません。"));
-  layout->addWidget(auto_update);
-  auto* buttons = new QHBoxLayout();
-  auto* add = new QPushButton(QString::fromUtf8("追加"), &dialog);
-  auto* recommended = new QPushButton(
-      QString::fromUtf8("推奨語彙を追加"), &dialog);
-  auto* reset_system = new QPushButton(
-      QString::fromUtf8("推奨語彙を初期状態に戻す"), &dialog);
-  auto* reset_all = new QPushButton(
-      QString::fromUtf8("英字表記辞書を完全に初期化"), &dialog);
-  auto* remove = new QPushButton(QString::fromUtf8("選択行を削除"), &dialog);
-  remove->setToolTip(QString::fromUtf8(
-      "Ctrl / Shift で複数行を選択できます。Ctrl+A で全行選択できます。"));
-  auto* import_button = new QPushButton(QString::fromUtf8("インポート"), &dialog);
-  auto* export_button = new QPushButton(QString::fromUtf8("エクスポート"), &dialog);
-  for (auto* button : {add, recommended, remove, import_button,
-                       export_button}) {
-    buttons->addWidget(button);
-  }
-  layout->addLayout(buttons);
-  auto* reset_row = new QHBoxLayout();
-  reset_row->addWidget(reset_system);
-  reset_row->addWidget(reset_all);
-  reset_row->addStretch();
-  layout->addLayout(reset_row);
-  bool fully_reset = false;
-  bool reset_presets = false;
-  auto* confirm = new QDialogButtonBox(QDialogButtonBox::Ok |
-                                        QDialogButtonBox::Cancel, &dialog);
-  layout->addWidget(confirm);
-
-  // Search only hides rows. It never removes them from export or saving.
-  const auto refresh_search = [table, search, search_count]() {
-    const QString query = search->text().trimmed();
-    int visible = 0;
-    for (int row = 0; row < table->rowCount(); ++row) {
-      const auto* input = table->item(row, 0);
-      const auto* preferred = table->item(row, 1);
-      const bool match = query.isEmpty() ||
-          (input && input->text().contains(query, Qt::CaseInsensitive)) ||
-          (preferred &&
-           preferred->text().contains(query, Qt::CaseInsensitive));
-      table->setRowHidden(row, !match);
-      if (match) ++visible;
-    }
-    search_count->setText(QString::fromUtf8("%1 / %2 件")
-                              .arg(visible).arg(table->rowCount()));
-  };
-  QObject::connect(search, &QLineEdit::textChanged, &dialog,
-                   [table, refresh_search](const QString&) {
-    table->clearSelection();
-    refresh_search();
-  });
-  QObject::connect(table, &QTableWidget::itemChanged, &dialog,
-                   [table, refresh_search](QTableWidgetItem* changed) {
-    if (changed && changed->column() != 4) {
-      UpdateEnglishRowManagement(table, changed->row());
-    }
-    refresh_search();
-  });
-
-  // Sort by clicking any column heading. Snapshot and recreate complete rows
-  // so embedded mode combo boxes remain paired with their text/checkbox data.
-  table->horizontalHeader()->setSectionsClickable(true);
-  table->horizontalHeader()->setSortIndicatorShown(true);
-  table->horizontalHeader()->setSortIndicator(-1, Qt::AscendingOrder);
-  int sorted_column = -1;
-  Qt::SortOrder sorted_order = Qt::AscendingOrder;
-  QObject::connect(table->horizontalHeader(), &QHeaderView::sectionClicked,
-                   &dialog, [table, refresh_search, &sorted_column,
-                             &sorted_order](int column) {
-    if (column < 0 || column > 4) return;
-    if (sorted_column == column) {
-      sorted_order = sorted_order == Qt::AscendingOrder
-                         ? Qt::DescendingOrder : Qt::AscendingOrder;
-    } else {
-      sorted_order = Qt::AscendingOrder;
-    }
-    sorted_column = column;
-    auto rows = CaptureEnglishTableRows(table);
-    std::stable_sort(rows.begin(), rows.end(),
-                     [column, &sorted_order](const EnglishTableRowState& a,
-                                             const EnglishTableRowState& b) {
-      int result = 0;
-      switch (column) {
-        case 0:
-          result = QString::compare(a.input, b.input, Qt::CaseInsensitive);
-          break;
-        case 1:
-          result = QString::compare(a.preferred, b.preferred,
-                                    Qt::CaseInsensitive);
-          break;
-        case 2:
-          result = a.behavior - b.behavior;
-          break;
-        case 3:
-          result = static_cast<int>(a.enabled) -
-                   static_cast<int>(b.enabled);
-          break;
-        default:
-          result = QString::compare(
-              a.system_preset_id.isEmpty() ? QStringLiteral("カスタム")
-                                            : QStringLiteral("システム"),
-              b.system_preset_id.isEmpty() ? QStringLiteral("カスタム")
-                                            : QStringLiteral("システム"));
-          break;
-      }
-      return sorted_order == Qt::AscendingOrder ? result < 0 : result > 0;
-    });
-    RestoreEnglishTableRows(table, rows);
-    table->horizontalHeader()->setSortIndicator(column, sorted_order);
-    refresh_search();
-  });
-
-  const auto insert_row = [table, search, refresh_search,
-                           &sorted_column, &dialog](int at) {
-    if (table->rowCount() >= 4096) {
-      QMessageBox::warning(&dialog, dialog.windowTitle(),
-                           QString::fromUtf8("登録数の上限は4096件です。"));
-      return;
-    }
-    EnglishEntry row;
-    row.set_input("example");
-    row.set_preferred("Example");
-    row.set_behavior(EnglishEntry::AUTO_ASCII);
-    InsertEnglishExceptionRow(table, row, at);
-    // Insertions at an arbitrary position invalidate the displayed sort.
-    sorted_column = -1;
-    table->horizontalHeader()->setSortIndicator(-1, Qt::AscendingOrder);
-    if (!search->text().isEmpty()) search->clear();
-    refresh_search();
-    table->setCurrentCell(at, 0);
-    table->editItem(table->item(at, 0));
-  };
-  QObject::connect(add, &QPushButton::clicked, &dialog,
-                   [table, insert_row]() { insert_row(table->rowCount()); });
-  QObject::connect(recommended, &QPushButton::clicked, &dialog,
-                   [table, search, refresh_search, &dialog]() {
-    // Do not replace user-defined spellings, modes, or disabled rows.
-    // Commit the additions to the outer dialog only after its OK button.
-    std::vector<EnglishEntry> existing;
-    QString error;
-    if (!ReadEnglishExceptionRows(table, &existing, &error)) {
-      QMessageBox::warning(&dialog, dialog.windowTitle(), error);
-      return;
-    }
-    int appended = 0;
-    for (const auto& preset : config::ConfigHandler::RecommendedEnglishInputExceptions()) {
-      if (std::any_of(existing.begin(), existing.end(),
-                      [&preset](const EnglishEntry& old) {
-                        return old.input() == preset.input();
-                      })) {
-        continue;
-      }
-      if (table->rowCount() >= 4096) break;
-      AddEnglishExceptionRow(table, preset);
-      existing.push_back(preset);
-      ++appended;
-    }
-    if (!search->text().isEmpty()) search->clear();
-    refresh_search();
-    QMessageBox::information(&dialog, dialog.windowTitle(),
-                             QString::fromUtf8("推奨語彙を%1件追加しました。")
-                                 .arg(appended));
-  });
-  // A reset is intentionally explicit; the outer dialog's Apply button is
-  // still required before any configuration is persisted.
-  const auto replace_rows = [table, search, refresh_search](
-      const std::vector<EnglishEntry>& rows) {
-    const QSignalBlocker blocker(table);
-    table->setRowCount(0);
-    for (const auto& row : rows) AddEnglishExceptionRow(table, row);
-    search->clear();
-    refresh_search();
-  };
-  QObject::connect(reset_system, &QPushButton::clicked, &dialog,
-                   [table, replace_rows, &dialog, &reset_presets]() {
-    if (QMessageBox::question(&dialog, dialog.windowTitle(),
-        QString::fromUtf8("システム推奨語彙を現在の標準状態に戻します。"
-                          "カスタム行は維持します。続行しますか？"),
-        QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes) return;
-    std::vector<EnglishEntry> existing;
-    QString error;
-    if (!ReadEnglishExceptionRows(table, &existing, &error)) {
-      QMessageBox::warning(&dialog, dialog.windowTitle(), error);
-      return;
-    }
-    std::vector<EnglishEntry> kept;
-    std::map<std::string, bool> keys;
-    for (const auto& row : existing) {
-      if (!row.has_system_preset_id() || row.system_preset_id().empty()) {
-        kept.push_back(row);
-        keys[row.input()] = true;
-      }
-    }
-    for (const auto& row :
-         config::ConfigHandler::RecommendedEnglishInputExceptions()) {
-      if (keys.emplace(row.input(), true).second) kept.push_back(row);
-    }
-    replace_rows(kept);
-    reset_presets = true;
-  });
-  QObject::connect(reset_all, &QPushButton::clicked, &dialog,
-                   [replace_rows, auto_update, &dialog, &fully_reset]() {
-    if (QMessageBox::question(&dialog, dialog.windowTitle(),
-        QString::fromUtf8("カスタム行もすべて削除し、英字表記辞書を初期状態に戻します。"
-                          "必要に応じて先にエクスポートしてください。続行しますか？"),
-        QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes) return;
-    replace_rows(config::ConfigHandler::RecommendedEnglishInputExceptions());
-    auto_update->setChecked(true);
-    fully_reset = true;
-  });
-  const auto remove_selected = [table, refresh_search, &dialog]() {
-    const auto rows = SelectedVisibleEnglishRows(table);
-    if (rows.empty()) return;
-    if (rows.size() > 1 && QMessageBox::question(
-            &dialog, dialog.windowTitle(),
-            QString::fromUtf8("選択した%1行を削除しますか？")
-                .arg(static_cast<int>(rows.size())),
-            QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes) {
-      return;
-    }
-    {
-      QSignalBlocker blocker(table);
-      // Descending indices prevent shifts from deleting the wrong rows.
-      for (int row : rows) table->removeRow(row);
-    }
-    refresh_search();
-  };
-  QObject::connect(table, &QWidget::customContextMenuRequested, &dialog,
-                   [table, insert_row, remove_selected](const QPoint& pos) {
-    const int row = table->rowAt(pos.y());
-    QMenu menu(table);
-    if (row < 0) {
-      QAction* append = menu.addAction(QString::fromUtf8("末尾に追加"));
-      if (menu.exec(table->viewport()->mapToGlobal(pos)) == append) {
-        insert_row(table->rowCount());
-      }
-      return;
-    }
-    auto chosen_rows = SelectedVisibleEnglishRows(table);
-    if (std::find(chosen_rows.begin(), chosen_rows.end(), row) ==
-        chosen_rows.end()) {
-      table->clearSelection();
-      table->selectRow(row);
-      chosen_rows = SelectedVisibleEnglishRows(table);
-    }
-    QAction* above = menu.addAction(QString::fromUtf8("この行の上に追加"));
-    QAction* below = menu.addAction(QString::fromUtf8("この行の下に追加"));
-    menu.addSeparator();
-    QAction* erase = menu.addAction(
-        chosen_rows.size() > 1
-            ? QString::fromUtf8("選択した%1行を削除")
-                  .arg(static_cast<int>(chosen_rows.size()))
-            : QString::fromUtf8("この行を削除"));
-    QAction* chosen = menu.exec(table->viewport()->mapToGlobal(pos));
-    if (chosen == above) {
-      insert_row(row);
-    } else if (chosen == below) {
-      insert_row(row + 1);
-    } else if (chosen == erase) {
-      remove_selected();
-    }
-  });
-  QObject::connect(remove, &QPushButton::clicked, &dialog, remove_selected);
-  QObject::connect(import_button, &QPushButton::clicked, &dialog,
-                   [&dialog, table, search, refresh_search]() {
-    const QString path = QFileDialog::getOpenFileName(
-        &dialog, QString::fromUtf8("例外規則をインポート"), {},
-        QStringLiteral("JSON (*.json);;TSV (*.tsv)"));
-    if (path.isEmpty()) return;
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly) || file.size() > 2 * 1024 * 1024) {
-      QMessageBox::warning(&dialog, dialog.windowTitle(),
-                           QString::fromUtf8("ファイルを開けないかサイズが大きすぎます。"));
-      return;
-    }
-    std::vector<EnglishEntry> incoming;
-    QString error;
-    if (!LoadEnglishExceptionFile(file.readAll(),
-                                  path.endsWith(QStringLiteral(".json"),
-                                                Qt::CaseInsensitive),
-                                  &incoming, &error)) {
-      QMessageBox::warning(&dialog, dialog.windowTitle(), error);
-      return;
-    }
-    const auto choice = QMessageBox::question(
-        &dialog, dialog.windowTitle(),
-        QString::fromUtf8("［はい］は入力列が同じ登録を更新し、その他を追加します。"
-                          "［いいえ］は全件置換します。"),
-        QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel);
-    if (choice == QMessageBox::Cancel) return;
-    std::vector<EnglishEntry> merged;
-    if (choice == QMessageBox::Yes) {
-      if (!ReadEnglishExceptionRows(table, &merged, &error)) {
-        QMessageBox::warning(&dialog, dialog.windowTitle(), error);
-        return;
-      }
-      for (const auto& entry : incoming) {
-        auto it = std::find_if(merged.begin(), merged.end(),
-            [&entry](const EnglishEntry& old) {
-              return old.input() == entry.input();
-            });
-        if (it != merged.end()) *it = entry;
-        else merged.push_back(entry);
-      }
-    } else {
-      merged = std::move(incoming);
-    }
-    if (merged.size() > 4096) {
-      QMessageBox::warning(&dialog, dialog.windowTitle(),
-                           QString::fromUtf8("登録数の上限は4096件です。"));
-      return;
-    }
-    {
-      QSignalBlocker blocker(table);
-      table->setRowCount(0);
-      for (const auto& entry : merged) AddEnglishExceptionRow(table, entry);
-    }
-    if (!search->text().isEmpty()) search->clear();
-    refresh_search();
-  });
-  QObject::connect(export_button, &QPushButton::clicked, &dialog,
-                   [&dialog, table]() {
-    std::vector<EnglishEntry> entries;
-    QString error;
-    if (!ReadEnglishExceptionRows(table, &entries, &error)) {
-      QMessageBox::warning(&dialog, dialog.windowTitle(), error);
-      return;
-    }
-    const QString path = QFileDialog::getSaveFileName(
-        &dialog, QString::fromUtf8("例外規則をエクスポート"),
-        QStringLiteral("english_exceptions.tsv"),
-        QStringLiteral("TSV (*.tsv);;JSON (*.json)"));
-    if (path.isEmpty()) return;
-    const bool json = path.endsWith(QStringLiteral(".json"),
-                                    Qt::CaseInsensitive);
-    QSaveFile file(path);
-    const QByteArray bytes = ExportEnglishExceptionFile(entries, json);
-    if (!file.open(QIODevice::WriteOnly) ||
-        file.write(bytes) != bytes.size() || !file.commit()) {
-      file.cancelWriting();
-      QMessageBox::warning(&dialog, dialog.windowTitle(),
-                           QString::fromUtf8("書き込みに失敗しました。"));
-    }
-  });
-  QObject::connect(confirm, &QDialogButtonBox::rejected,
-                   &dialog, &QDialog::reject);
-  QObject::connect(confirm, &QDialogButtonBox::accepted, &dialog,
-                   [this, table, auto_update, &fully_reset, &reset_presets,
-                    &dialog]() {
-    std::vector<EnglishEntry> entries;
-    QString error;
-    if (!ReadEnglishExceptionRows(table, &entries, &error)) {
-      QMessageBox::warning(&dialog, dialog.windowTitle(), error);
-      return;
-    }
-    std::map<std::string, EnglishEntry> originals;
-    for (const auto& old : english_input_exceptions_) {
-      if (!old.system_preset_id().empty()) {
-        originals[old.system_preset_id()] = old;
-      }
-    }
-    std::set<std::string> kept_ids;
-    for (auto& row : entries) {
-      const std::string id = row.system_preset_id();
-      if (id.empty()) continue;
-      const auto it = originals.find(id);
-      bool matches_catalog = false;
-      for (const auto& preset :
-           config::ConfigHandler::RecommendedEnglishInputExceptions()) {
-        if (preset.system_preset_id() != id) continue;
-        matches_catalog = SameEnglishRuleContent(row, preset);
-        break;
-      }
-      const bool matches_original =
-          it != originals.end() && SameEnglishRuleContent(row, it->second);
-      if (!matches_original && !matches_catalog) {
-        row.clear_system_preset_id();
-        continue;
-      }
-      kept_ids.insert(id);
-    }
-    std::set<std::string> suppressed(
-        base_config_.suppressed_english_preset_ids().begin(),
-        base_config_.suppressed_english_preset_ids().end());
-    if (fully_reset) suppressed.clear();
-    if (!fully_reset && !reset_presets) {
-      std::set<std::string> remaining_inputs;
-      for (const auto& row : entries) remaining_inputs.insert(row.input());
-      std::set<std::string> official_ids;
-      for (const auto& preset :
-           config::ConfigHandler::RecommendedEnglishInputExceptions()) {
-        official_ids.insert(preset.system_preset_id());
-      }
-      for (const auto& old : english_input_exceptions_) {
-        if (old.system_preset_id().empty() &&
-            remaining_inputs.count(old.input()) == 0 &&
-            official_ids.count(old.input()) != 0) {
-          suppressed.insert(old.input());
-        }
-      }
-    }
-    if (reset_presets) {
-      for (const auto& preset :
-           config::ConfigHandler::RecommendedEnglishInputExceptions()) {
-        suppressed.erase(preset.system_preset_id());
-      }
-    }
-    for (const auto& [id, old] : originals) {
-      if (kept_ids.find(id) == kept_ids.end() && !reset_presets &&
-          !fully_reset) {
-        suppressed.insert(id);
-      }
-    }
-    // Explicitly restored managed rows override old tombstones.
-    for (const auto& id : kept_ids) suppressed.erase(id);
-    base_config_.clear_suppressed_english_preset_ids();
-    for (const auto& id : suppressed) {
-      base_config_.add_suppressed_english_preset_ids(id);
-    }
-    base_config_.set_auto_update_english_presets(auto_update->isChecked());
-    if (fully_reset) enableEnglishExceptionsCheckBox->setChecked(true);
-    english_input_exceptions_ = std::move(entries);
-    dialog.accept();
-    EnableApplyButton();
-  });
-  refresh_search();
-  dialog.exec();
 }
 
 void ConfigDialog::RefreshRomanPresetUi() {
@@ -9142,12 +9051,23 @@ void ConfigDialog::SelectInputModeSetting(int index) {
   const bool roman_input = (index == 0 || index == 2);
   editRomanTableButton->setEnabled(roman_input);
   romanTablePresetComboBox->setEnabled(roman_input);
+  logicalLayoutPresetComboBox->setEnabled(roman_input);
+  editLogicalLayoutButton->setEnabled(roman_input);
   dimPendingRomanInputCheckBox->setEnabled(roman_input);
 
   const bool dimness_enabled =
       roman_input && dimPendingRomanInputCheckBox->isChecked();
   pendingRomanDimnessLabel->setEnabled(dimness_enabled);
   pendingRomanDimnessSpinBox->setEnabled(dimness_enabled);
+}
+
+void ConfigDialog::UpdateLiveBackspaceControls() {
+  const bool live = liveConversionCheckBox->isChecked();
+  const bool editing = live && liveBackspaceReadingCheckBox->isChecked();
+  liveBackspaceReadingCheckBox->setEnabled(live);
+  liveBackspaceResumeCheckBox->setEnabled(editing);
+  liveBackspaceDelaySpinBox->setEnabled(
+      editing && liveBackspaceResumeCheckBox->isChecked());
 }
 
 void ConfigDialog::SelectLiveConversionSetting(int state) {
@@ -9172,6 +9092,7 @@ void ConfigDialog::SelectLiveConversionSetting(int state) {
   liveConversionMinKeyLengthLabel->setEnabled(enabled);
   liveConversionMinKeyLengthSpinBox->setEnabled(enabled);
   showLiveConversionRubyWindow->setEnabled(enabled);
+  UpdateLiveBackspaceControls();
   showCandidateWindowOnInitialConversionCheckBox->setEnabled(!enabled);
 
   // Zenz also corrects explicit normal conversion when live conversion is off.
@@ -9250,6 +9171,8 @@ void ConfigDialog::SelectZenzRightContextSetting(int state) {
 void ConfigDialog::SelectAutoConversionSetting(int state) {
   const bool enabled = static_cast<bool>(state);
 
+  mitsumeRankingCheckBox->setEnabled(!enabled);
+  mitsumeModelComboBox->setEnabled(!enabled && mitsumeRankingCheckBox->isChecked());
   kutenCheckBox->setEnabled(enabled);
   toutenCheckBox->setEnabled(enabled);
   questionMarkCheckBox->setEnabled(enabled);
@@ -9292,7 +9215,7 @@ void ConfigDialog::SelectSuggestionSetting(int state) {
 }
 
 void ConfigDialog::ResetToDefaults() {
-  const QString message =
+  QString message =
       tr("When you reset %1 settings, any changes "
          "you've made will be reverted to the default settings. "
          "Do you want to reset settings? "
@@ -9301,6 +9224,17 @@ void ConfigDialog::ResetToDefaults() {
          " - Input history\n"
          " - Administrator settings")
           .arg(GuiUtil::ProductName());
+#if defined(_WIN32) || defined(__APPLE__)
+  message += QLocale().language() == QLocale::Japanese
+      ? QString::fromUtf8("\n\n打鍵音の設定も初期値に戻ります。登録音源は保持されます。")
+      : QStringLiteral("\n\nTyping sound settings will also reset. Registered sounds are kept.");
+#endif  // _WIN32 || __APPLE__
+  message += QLocale().language() == QLocale::Japanese
+      ? QStringLiteral("\n英字表記辞書の登録内容は保持されます。")
+      : QStringLiteral("\nEnglish spelling dictionary entries will be kept.");
+  message += QLocale::system().language() == QLocale::Japanese
+      ? QStringLiteral("\n外部ファイルは登録を残して無効にします。")
+      : QStringLiteral("\nLinked files stay registered but disabled.");
   if (QMessageBox::Ok ==
       QMessageBox::question(this, windowTitle(), message,
                             QMessageBox::Ok | QMessageBox::Cancel,
@@ -9313,8 +9247,13 @@ void ConfigDialog::ResetToDefaults() {
     for (const auto &item : base_config_.user_roman_table_presets()) {
       *defaults.add_user_roman_table_presets() = item;
     }
+    config::ResetLocalLexicons(base_config_, &defaults);
+    english_dictionary::CopyDictionary(base_config_, &defaults);
     ConvertFromProto(defaults);
     UpdateDependentControls();
+#if defined(_WIN32) || defined(__APPLE__)
+    if (typing_sound_reset_) typing_sound_reset_();
+#endif  // _WIN32 || __APPLE__
     suppress_apply_button_update_ = was_suppressed;
     EnableApplyButton();
   }
@@ -9434,6 +9373,7 @@ void ConfigDialog::RestorePreviousDefaultImeSetting() {
 void ConfigDialog::UpdateDependentControls() {
 #ifdef _WIN32
   modeIndicatorThemeComboBox->setEnabled(useModeIndicator->isChecked());
+  use_mode_indicator_on_focus_->setEnabled(useModeIndicator->isChecked());
 #endif  // _WIN32
   UpdateRendererAppearanceControls();
   SelectInputModeSetting(inputModeComboBox->currentIndex());
@@ -9460,6 +9400,9 @@ void ConfigDialog::RecordCurrentStateAsApplied() {
 }
 
 bool ConfigDialog::IsModified() const {
+#if defined(_WIN32) || defined(__APPLE__)
+  if (typing_sound_modified_ && typing_sound_modified_()) return true;
+#endif  // _WIN32 || __APPLE__
   config::Config current_config;
   ConvertToProto(&current_config);
 

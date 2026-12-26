@@ -63,6 +63,14 @@ struct TipSurroundingTextInfo {
   // True when surrounding text came from the legacy IMM32 document-feed
   // fallback rather than a synchronous TSF text-range read.
   bool used_legacy_imm32_fallback = false;
+  // Audio-only veto from the current synchronous TSF read. Missing scope
+  // information does not veto playback; it is not proof of a safe field.
+  bool typing_sound_scope_blocked = false;
+  bool local_lexicon_normal_input = false;
+  // Requires at least one explicit, supported TSF scope.
+  bool allows_empty_context = false;
+
+  void SetInputScopes(const std::vector<InputScope>& input_scopes);
 };
 
 class TipSurroundingText {
@@ -125,6 +133,10 @@ class TipSurroundingText {
 
 class TipSurroundingTextUtil {
  public:
+  // Both reads must agree. Only the generic read includes the selection.
+  static bool VerifiedEmptySurroundings(const TipSurroundingTextInfo& generic,
+                                        const TipSurroundingTextInfo& extended);
+
   // Returns true when |text| contains a TSF embedded-object marker.
   static bool ContainsEmbeddedObject(std::wstring_view text);
 
@@ -139,6 +151,10 @@ class TipSurroundingTextUtil {
   static bool ShouldMoveAnchorForReconversion(
       bool move_anchor, bool retrieve_selected_text,
       const TipSurroundingTextInfo& info);
+
+  // Audio-only policy. Missing scopes do not veto playback. Explicit sensitive
+  // or unsupported scope values still do. Do not change conversion rules.
+  static bool BlocksTypingSound(const std::vector<InputScope>& input_scopes);
 
   // Returns true when the scope list explicitly contains IS_PASSWORD.
   static bool ContainsPasswordInputScope(

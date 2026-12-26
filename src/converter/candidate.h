@@ -64,6 +64,7 @@ namespace converter {
 // This is evidence about the chosen path, not a claim that the word is
 // unambiguous or that the candidate's surface was explicitly user-selected.
 struct ProperNounSpan {
+  bool operator==(const ProperNounSpan&) const = default;
   size_t key_offset = 0;
   size_t value_offset = 0;
   std::string key;
@@ -82,6 +83,7 @@ struct ProperNounSpan {
 // Offsets are UTF-8 byte offsets within Candidate::key/value.  This is
 // path evidence, not proof of an explicit user selection or of intent.
 struct UserDictionarySpan {
+  bool operator==(const UserDictionarySpan&) const = default;
   size_t key_offset = 0;
   size_t value_offset = 0;
   std::string key;
@@ -93,6 +95,7 @@ struct UserDictionarySpan {
 class Candidate {
  public:
   Candidate() = default;
+  bool operator==(const Candidate&) const = default;
 
   enum Command {
     DEFAULT_COMMAND = 0,
@@ -181,6 +184,11 @@ class Candidate {
   // Final ordering constraints. These are separate from scoring attributes so
   // that score/history changes cannot violate hard candidate-ordering policy.
   uint8_t ranking_constraints = RankingConstraint::NONE;
+
+  // Opaque built-in date format at display time. Zero for all ordinary
+  // candidates and when this selection must not create a preference.
+  uint8_t date_format_id = 0;
+  bool date_vertical = false;
 
   Category category = DEFAULT_CATEGORY;
 

@@ -13,6 +13,65 @@ Platform-specific notices for bundled Zenz runtime and model files are maintaine
 These notices cover the bundled Zenz GGUF model, llama.cpp / ggml runtime
 components, and the local inference privacy note.
 
+### Mitsume development builds
+
+Development packages can include the CPU scoring worker and Nano. Medium is optional.
+Look under `mitsume/licenses/` on Windows or
+`Mozc.app/Contents/Resources/MitsumeRuntime/licenses/` on macOS.
+
+- [mitsume-engine](https://github.com/sizumita/mitsume-engine/tree/0aa24b877a9fb38aed7cc577715f8633f8ad75d5)
+  (Apache-2.0, sizumita). Mozkey adds direct character LM scoring to
+  `mitsume-ggml/src/lib.rs` and supplies the worker. The license is in
+  `mitsume-LICENSE.txt` on Windows and `mitsume-engine-LICENSE.txt` on macOS.
+- [Mitsume v1 Nano](https://huggingface.co/sizumita/mitsume-v1-nano/tree/5a215cb9b37b307a8c61a879e15b4e9a82296b9a)
+  (Apache-2.0, sizumita). The adjacent `nano/` directory contains the original
+  weights, configuration, vocabulary, LICENSE and README.md. The conversion
+  dictionaries `lexicon.dict` and `english.dat` are excluded.
+- [Mitsume v1 Medium](https://huggingface.co/sizumita/mitsume-v1-medium/tree/45bda2ec1a10bc71b407940744a03b692f7b5fe8)
+  (Apache-2.0, sizumita). The `medium/` directory retains the original
+  configuration, vocabulary, LICENSE and README.md. In the direct Q8 x64 build
+  Mozkey contributors omit Pruner, convert 96 matrices to signed block-64 INT8
+  with F16 maxima and add a loader to `mitsume-ggml/cpp/direct_charlm_sme2.hpp`
+  in a private build copy. The original-weight build quantizes at load time.
+- [ggml](https://github.com/ggml-org/ggml/tree/4b326040f9303c302abf1ab9703261be2286b167)
+  (MIT, the ggml authors). See `ggml-LICENSE.txt`.
+- On Apple Silicon, Mozkey changes the engine's CMake input to select a local
+  [KleidiAI](https://github.com/ARM-software/kleidiai/tree/c80157210987eedaab2509638ef5e15950c53a8c)
+  checkout. See `kleidiai-Apache-2.0.txt`, `kleidiai-BSD-3-Clause.txt` and
+  the source attributions in `Mitsume-notices.txt`.
+
+[The notice generator](tools/mitsume/notices.py) includes the Mozkey BSD terms,
+modification notes and license files from the locked Rust registry archives
+in `Mitsume-notices.txt`. Its inventory includes build dependencies.
+
+## Qt Base
+
+Mozkey uses Qt Base under LGPLv3. Both LGPLv3 and GPLv3 license texts
+are included in [credits_en.html](src/data/installer/credits_en.html).
+This does not change the license of Mozkey's own code.
+
+The current default Qt source input is pinned in
+[`update_deps.py`](src/build_tools/update_deps.py). The build recipe is
+[`build_qt.py`](src/build_tools/build_qt.py), which applies a local
+`qyieldcpu.h` compatibility modification after extracting the archive.
+An unmodified upstream archive alone is therefore not the complete
+corresponding source for builds using that recipe.
+
+For each distributed binary, verify the actual Qt source revision, local
+changes, configuration and build/install scripts. Provide the complete
+corresponding source for the distributed Qt libraries (including changes
+and the applicable build/install scripts) through an appropriate GPLv3
+section 6 source-delivery method, and identify it alongside the binary.
+Verify that users can use an interface-compatible modified Qt library or
+otherwise exercise their LGPLv3 relinking rights, including any required
+installation information. Modification of the Qt portions and reverse
+engineering for debugging such modifications are not restricted by Mozkey.
+Review the applicable Qt third-party notices as well.
+
+This description is not evidence that a particular release has satisfied
+these obligations; the exact release inputs and source delivery must be
+verified before distribution.
+
 ## Generated dictionary data
 
 Release-bundled dictionary notices, source revisions and upstream legal
@@ -46,17 +105,19 @@ notes.
 * Data/license note: upstream lists source-specific license notes including
   Japanese Wikipedia-derived data, Mozc dictionary data, id.def, and source code.
 
-### dic-nico-intersection-pixiv
+### dic-nico-intersection-pixiv (standalone only)
 
 * Default source: [Niccori250k fork](https://github.com/Niccori250k/dic-nico-intersection-pixiv),
-  at the pinned revision recorded in `tools/dictionary/locks/daily_sources.json`.
+  at the pinned revision recorded in `tools/dictionary/locks/optional_nico_pixiv.json`.
 * Original project: [ncaq/dic-nico-intersection-pixiv](https://github.com/ncaq/dic-nico-intersection-pixiv).
 * Used for: nico/pixiv delta dictionary
 * Provenance: the importer verifies the pinned revision, file size, and SHA-256,
   and records the source details in a generated manifest.
 * License / generated output: both project READMEs state that the source code is
   MIT-licensed and that the authors do not claim copyright over the generated
-  dictionary output.
+  dictionary output. This is not a license grant on behalf of the
+  original encyclopedia or data owners. This source is excluded from daily
+  dictionaries and release packages.
 
 ### mozcdic-ut-personal-names
 

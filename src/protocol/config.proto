@@ -180,11 +180,63 @@ message Config {
   }
   repeated UserRomanTablePreset user_roman_table_presets = 1402;
 
-  // Read-only UTF-8 TSV file (reading TAB candidate).  The source remains
+  // Optional character-to-character remapping for desktop Roman input.
+  // Source and target are unshifted ASCII character codes, not scan codes.
+  // An absent entry preserves the incoming character. Disabling this feature
+  // retains the mapping so that it can be re-enabled without losing edits.
+  message SimpleLogicalLayoutEntry {
+    optional uint32 source = 1;
+    optional uint32 target = 2;
+  }
+  optional bool enable_simple_logical_layout = 1403 [default = false];
+  repeated SimpleLogicalLayoutEntry simple_logical_layout = 1404;
+  // Empty selects the custom mapping above. A known ID selects a built-in
+  // layout without overwriting the saved custom mapping. Unknown IDs are inert.
+  optional string simple_logical_layout_preset_id = 1405 [default = ""];
+
+  // Reserved for the discontinued experimental layer configuration.
+  reserved 1406, 1407;
+  reserved "enable_simple_logical_layer", "simple_logical_layer";
+
+  // Discontinued ASCII-mode layouts. Old values are inert unknown fields.
+  // Never reuse these numbers or names, even if a config is saved again.
+  reserved 1408, 1409, 1410;
+  reserved "simple_ascii_layout_mode", "simple_ascii_layout",
+      "simple_ascii_layout_preset_id";
+
+  // Opt-in profile-local lexicon-<id>.tsv sources. Lowercase ASCII IDs only.
+  // Empty disables external lexicons only. Never interpret these as paths.
+  repeated string local_lexicon_ids = 1458;
+  // Disabled registrations are retained without granting read access.
+  repeated string disabled_local_lexicon_ids = 1459;
+  // Retired per-feature permissions. On desktop, follow the main settings.
+  // 1450..1452 belong to live Backspace on main. Old local registrations
+  // at 1450/1451 used a different wire type and are read only on file load.
+  reserved 1453 to 1456;
+  reserved "local_lexicon_live", "local_lexicon_prediction",
+      "local_lexicon_suggestion", "local_lexicon_mitsume", "local_lexicon_zenz";
+
+  // Sparse overrides are keyed by ID, never by the position in an active
+  // or disabled list. Missing entries keep the original three-column meaning.
+  message LocalLexiconDefault {
+    optional string id = 1;
+    optional string mode = 2;
+    // No path means the original profile-local Phase 11 registration.
+    // The desktop UI resolves the format and encoding before activation.
+    optional string file_path = 3;
+    optional string text_format = 4;
+    optional string charset = 5;
+    optional string display_name = 6;
+    // Unset preserves strict parsing, including links saved before two-column support.
+    optional string missing_pos = 7;
+  }
+  repeated LocalLexiconDefault local_lexicon_defaults = 1457;
+
+  // Read-only TSV file (reading TAB candidate).  The source remains
   // disabled unless the user explicitly opts in.  Never reuse these field IDs.
   optional bool enable_external_dictionary = 1065 [default = false];
   optional string external_dictionary_path = 1066 [default = ""];
-  // Ordered UTF-8 TSV sources. The legacy path stays as a fallback.
+  // Ordered TSV sources. The legacy path stays as a fallback.
   repeated string external_dictionary_paths = 1067;
 
   // Metadata keyed by path, not by the position in external_dictionary_paths.
@@ -198,6 +250,8 @@ message Config {
     optional string path = 1;
     optional string display_name = 2;
     optional MatchMode match_mode = 3 [default = EXACT];
+    // Unset preserves strict UTF-8 for existing registrations.
+    optional string charset = 4 [default = "utf8"];
   }
   repeated ExternalDictionarySourceOptions external_dictionary_source_options = 1068;
 
@@ -267,6 +321,9 @@ message Config {
   }
   optional SelectionShortcut selection_shortcut = 52
       [default = SHORTCUT_123456789];
+
+  // Commit through the focused segment on a normal conversion shortcut.
+  optional bool commit_on_candidate_shortcut = 1072 [default = false];
 
   // character form (Halfwidth/Fullwidth
   enum CharacterForm {
@@ -397,11 +454,26 @@ message Config {
   // 「を」, and 「が」 from being converted too eagerly while typing.
   optional uint32 live_conversion_min_key_length = 71 [default = 2];
 
+  // Hold the edited live clause as reading after Backspace. Independent
+  // of the ordinary typing delay. Mozkey enables both in ConfigHandler.
+  optional bool use_live_backspace_reading = 1450 [default = false];
+  optional bool resume_live_conversion_after_backspace = 1451 [default = false];
+  optional uint32 live_backspace_delay_msec = 1452 [default = 700];
+
   // When live conversion is disabled, the initial Convert command in
   // composition mode opens the conversion candidate window without advancing
   // the focused candidate. Mozkey enables this by default in ConfigHandler.
   optional bool show_candidate_window_on_initial_conversion = 72
       [default = false];
+
+  // Never interpret an old experimental switch as consent for this feature.
+  reserved 1411, 1412, 1413;
+  optional bool use_mitsume_unified_ranking = 1414 [default = false];
+  enum MitsumeModel {
+    MITSUME_NANO = 0;
+    MITSUME_MEDIUM = 1;
+  }
+  optional MitsumeModel mitsume_model = 1415 [default = MITSUME_NANO];
 
   // Use asynchronous Zenz correction for live conversion and, with it off, normal
   // conversion. Keep the existing field number and name for compatibility.
@@ -590,6 +662,10 @@ message Config {
   //
   // Use mode indicator feature.
   optional bool use_mode_indicator = 120 [default = true];
+  // Windows: also show the existing indicator on a new input focus.
+  // The master use_mode_indicator switch takes precedence.
+  // 1069 is already used by the saved mozkey-space ruby placement.
+  optional bool use_mode_indicator_on_focus = 1073 [default = true];
 
   // Windows input-mode indicator color theme. SYSTEM follows the current
   // Windows app appearance; explicit DARK/LIGHT remain fixed until changed by
@@ -694,7 +770,7 @@ message Config {
   // Empty string means the platform/default font.
   optional string candidate_ruby_font_name = 134 [default = ""];
 
-  // Show ruby window during live conversion on Windows.
+  // Show the reading in a separate window during live conversion.
   optional bool show_live_conversion_ruby_window = 135 [default = false];
 
 
@@ -751,9 +827,9 @@ message Config {
   optional RubyWindowColorPalette ruby_window_custom_color_palette = 141;
 
   // Window corner radius. 0 means square corners.
-  optional uint32 candidate_window_custom_corner_radius = 142 [default = 6];
-  optional uint32 suggest_window_custom_corner_radius = 143 [default = 6];
-  optional uint32 ruby_window_custom_corner_radius = 144 [default = 9];
+  optional uint32 candidate_window_custom_corner_radius = 142 [default = 13];
+  optional uint32 suggest_window_custom_corner_radius = 143 [default = 9];
+  optional uint32 ruby_window_custom_corner_radius = 144 [default = 16];
 
   // Candidate-like and ruby window size. 100 means the current default size.
   optional uint32 candidate_window_size_percent = 145 [default = 100];
@@ -791,7 +867,7 @@ message Config {
   // the 150% (144 DPI) baseline and are additionally scaled by
   // ruby_window_size_percent. Mozkey-specific fields use the 1000+ range.
   optional uint32 ruby_window_horizontal_padding = 1020 [default = 14];
-  optional uint32 ruby_window_vertical_padding = 1021 [default = 6];
+  optional uint32 ruby_window_vertical_padding = 1021 [default = 4];
   optional uint32 ruby_window_composition_gap = 1022 [default = 4];
 
   // Font weights use the Windows LOGFONT scale. The settings UI exposes
@@ -825,6 +901,27 @@ message Config {
   // Maximum ruby width as a percentage of the active monitor's work area.
   // Used by the Windows and macOS fixed-mode renderers.
   optional uint32 ruby_window_fixed_wrap_width_percent = 1056 [default = 90];
+
+  // Independent candidate and suggestion presentation. Absent fields preserve
+  // the refined v7 appearance. Spacing is a signed DIP adjustment per side,
+  // perpendicular to the text flow (not a font-size multiplier).
+  message CandidatePresentation {
+    enum SelectionStyle {
+      SELECTION_ACCENT = 0;
+      SELECTION_BACKGROUND = 1;
+      SELECTION_OUTLINE = 2;
+    }
+    optional int32 spacing_adjustment = 1 [default = 0];
+    optional SelectionStyle selection_style = 2 [default = SELECTION_ACCENT];
+    // Absent: use the selected border color of the resolved theme. 0xRRGGBB.
+    optional uint32 selection_color = 3;
+    // Used only by candidate_window_presentation for focused navigation.
+    // Unset uses a one-row margin. Explicit zero scrolls at the edge.
+    optional bool fixed_pages = 4 [default = false];
+    optional uint32 scroll_margin = 5 [default = 1];  // Rows, 0..4.
+  }
+  optional CandidatePresentation candidate_window_presentation = 1070;
+  optional CandidatePresentation suggest_window_presentation = 1071;
 
   enum WindowsImeIconStyle {
     WINDOWS_IME_ICON_DEFAULT = 0;

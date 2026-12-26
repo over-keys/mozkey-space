@@ -1,0 +1,37 @@
+name: Mitsume experiment regression tests
+on:
+  push:
+    branches: [experiment/mitsume]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: mitsume-experiment-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  regression:
+    if: github.ref == 'refs/heads/experiment/mitsume'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Run package and source regressions
+        run: |
+          python3 -m unittest discover -s tools/mitsume
+          python3 -m unittest discover -s tools/release/tests
+          python3 tools/check_no_network_symbols.py
+          python3 tools/check_macos_offline_source.py
+      - name: Select tracked sample dictionary for regression tests
+        shell: pwsh
+        run: ./tools/dictionary/use_merge_ut_profile.ps1 -Profile sample
+      - name: Run IME and model-worker regressions
+        working-directory: src
+        env:
+          ANDROID_NDK_HOME: ''
+        run: |
+          bazelisk test --config=oss_linux --test_output=errors \
+            //composer:composer_test //config:config_handler_test \
+            //engine:mitsume_ranking_test //mitsume:worker_test \
+            //session:session_test //session:zenz_live_corrector_test

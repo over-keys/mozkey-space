@@ -50,6 +50,7 @@
 #include "base/file_util.h"
 #include "base/system_util.h"
 #include "base/thread.h"
+#include "config/local_lexicon_config.h"
 #include "config/external_dictionary_config.h"
 #include "protocol/config.pb.h"
 #include "testing/gmock.h"
@@ -126,6 +127,409 @@ TEST_F(ConfigHandlerTest, LegacySpaceDelaySurvivesConfigFileReload) {
   EXPECT_FALSE(loaded.allow_zenz_emoji_changes());
 }
 
+TEST_F(ConfigHandlerTest, Phase17LegacyIdsKeepOrderAndMainPreferences) {
+  TempDirectory dir = testing::MakeTempDirectoryOrDie();
+  const auto path = FileUtil::JoinPath(dir.path(), "old.db");
+  Config stored;
+  stored.set_use_live_backspace_reading(true);
+  stored.set_resume_live_conversion_after_backspace(false);
+  stored.set_live_backspace_delay_msec(450);
+  auto* rule = stored.add_local_lexicon_defaults();
+  rule->set_id("beta");
+  rule->set_mode("prefer");
+  rule->set_file_path("synthetic.tsv");
+  rule->set_text_format("mozc");
+  rule->set_missing_pos("名詞");
+  rule->set_display_name("テスト");
+  rule->set_charset("sjis");
+  std::string wire = stored.SerializeAsString();
+  wire.append("\xd2\x5a\x05" "gamma" "\xda\x5a\x04" "beta" "\xd2\x5a\x05" "alpha");
+  ASSERT_OK(FileUtil::SetContents(path, wire));
+  ConfigHandler::SetConfigFileNameForTesting(path);
+  ConfigHandler::Reload();
+  auto cfg = ConfigHandler::GetCopiedConfig();
+  ASSERT_EQ(cfg.local_lexicon_ids_size(), 2);
+  EXPECT_EQ(cfg.local_lexicon_ids(0), "gamma");
+  EXPECT_EQ(cfg.local_lexicon_ids(1), "alpha");
+  ASSERT_EQ(cfg.disabled_local_lexicon_ids_size(), 1);
+  EXPECT_EQ(cfg.disabled_local_lexicon_ids(0), "beta");
+  ASSERT_EQ(cfg.local_lexicon_defaults_size(), 1);
+  EXPECT_EQ(cfg.local_lexicon_defaults(0).SerializeAsString(),
+            rule->SerializeAsString());
+  EXPECT_TRUE(cfg.use_live_backspace_reading());
+  EXPECT_TRUE(cfg.has_resume_live_conversion_after_backspace());
+  EXPECT_FALSE(cfg.resume_live_conversion_after_backspace());
+  EXPECT_EQ(cfg.live_backspace_delay_msec(), 450);
+  cfg.clear_local_lexicon_ids();
+  cfg.clear_disabled_local_lexicon_ids();
+  cfg.clear_local_lexicon_defaults();
+  ConfigHandler::SetConfig(cfg);
+  ConfigHandler::Reload();
+  const auto empty = ConfigHandler::GetCopiedConfig();
+  EXPECT_EQ(empty.local_lexicon_ids_size(), 0);
+  EXPECT_EQ(empty.disabled_local_lexicon_ids_size(), 0);
+  EXPECT_EQ(empty.live_backspace_delay_msec(), 450);
+}
+
+TEST_F(ConfigHandlerTest, Phase17DisabledOnlyRemainsDisabled) {
+  TempDirectory dir = testing::MakeTempDirectoryOrDie();
+  const auto path = FileUtil::JoinPath(dir.path(), "disabled.db");
+  // Old profile: only one disabled registration and a retired scope bit.
+  ASSERT_OK(FileUtil::SetContents(path, "\xda\x5a\x04" "beta" "\xe0\x5a\x01"));
+  ConfigHandler::SetConfigFileNameForTesting(path);
+  for (int i = 0; i < 2; ++i) {
+    ConfigHandler::Reload();
+    auto cfg = ConfigHandler::GetCopiedConfig();
+    EXPECT_EQ(cfg.local_lexicon_ids_size(), 0);
+    ASSERT_EQ(cfg.disabled_local_lexicon_ids_size(), 1);
+    EXPECT_EQ(cfg.disabled_local_lexicon_ids(0), "beta");
+    EXPECT_TRUE(cfg.use_live_backspace_reading());
+    EXPECT_TRUE(cfg.resume_live_conversion_after_backspace());
+    EXPECT_EQ(cfg.live_backspace_delay_msec(), 700);
+    cfg.set_use_live_conversion(!cfg.use_live_conversion());
+    ConfigHandler::SetConfig(cfg);
+  }
+}
+
+TEST_F(ConfigHandlerTest, Phase17NoPartialMigrationOrReactivation) {
+  TempDirectory dir = testing::MakeTempDirectoryOrDie();
+  const auto path = FileUtil::JoinPath(dir.path(), "mixed.db");
+  ConfigHandler::SetConfigFileNameForTesting(path);
+  for (bool current : {false, true}) {
+    Config stored;
+    if (current) stored.add_disabled_local_lexicon_ids("alpha");
+    std::string wire = stored.SerializeAsString();
+    wire.append("\xd2\x5a\x05" "alpha" "\xe0\x5a\x01");
+    if (!current) wire.append("\xda\x5a\x05" "alpha");
+    ASSERT_OK(FileUtil::SetContents(path, wire));
+    ConfigHandler::Reload();
+    const auto cfg = ConfigHandler::GetCopiedConfig();
+    EXPECT_EQ(cfg.local_lexicon_ids_size(), 0);
+    EXPECT_EQ(cfg.disabled_local_lexicon_ids_size(), current ? 1 : 0);
+    EXPECT_EQ(cfg.live_backspace_delay_msec(), 700);
+  }
+}
+
+constexpr auto kDefaultMitsumeModel = Config::MITSUME_NANO;
+
+TEST_F(ConfigHandlerTest, MitsumeModelIsIndependentOfOptInAndZenz) {
+  TempDirectory dir = testing::MakeTempDirectoryOrDie();
+  const auto path = FileUtil::JoinPath(dir.path(), "mitsume.db");
+  ConfigHandler::SetConfigFileNameForTesting(path);
+  ConfigHandler::Reload();
+  EXPECT_EQ(ConfigHandler::GetCopiedConfig().mitsume_model(), kDefaultMitsumeModel);
+  EXPECT_EQ(ConfigHandler::GetProductDefaultConfig().mitsume_model(),
+            kDefaultMitsumeModel);
+  EXPECT_FALSE(ConfigHandler::DefaultConfig().has_mitsume_model());
+
+  Config stored;
+  stored.set_use_mitsume_unified_ranking(false);
+  stored.set_use_zenz_live_correction(true);
+  const auto reload = [&](Config::MitsumeModel expected) {
+    ASSERT_OK(FileUtil::SetContents(path, stored.SerializeAsString()));
+    ConfigHandler::Reload();
+    const auto loaded = ConfigHandler::GetCopiedConfig();
+    EXPECT_EQ(loaded.mitsume_model(), expected);
+    EXPECT_FALSE(loaded.use_mitsume_unified_ranking());
+    EXPECT_TRUE(loaded.use_zenz_live_correction());
+  };
+  reload(kDefaultMitsumeModel);
+  for (auto model : {Config::MITSUME_NANO, Config::MITSUME_MEDIUM}) {
+    stored.set_mitsume_model(model);
+    reload(model);
+    EXPECT_TRUE(ConfigHandler::GetCopiedConfig().has_mitsume_model());
+  }
+}
+
+TEST_F(ConfigHandlerTest, Phase13FreshProfileHasEmptyCatalog) {
+  TempDirectory dir = testing::MakeTempDirectoryOrDie();
+  ConfigHandler::SetConfigFileNameForTesting(FileUtil::JoinPath(dir.path(), "new.db"));
+  ConfigHandler::Reload();
+  for (const auto& cfg : {ConfigHandler::GetCopiedConfig(),
+                          ConfigHandler::GetProductDefaultConfig()}) {
+    EXPECT_EQ(cfg.local_lexicon_ids_size(), 0);
+    EXPECT_EQ(cfg.disabled_local_lexicon_ids_size(), 0);
+    EXPECT_EQ(cfg.local_lexicon_defaults_size(), 0);
+  }
+}
+
+TEST_F(ConfigHandlerTest, Phase13OldFlagsCannotOverrideMainSettings) {
+  TempDirectory dir = testing::MakeTempDirectoryOrDie();
+  const auto path = FileUtil::JoinPath(dir.path(), "old.db");
+  Config stored;
+  stored.add_disabled_local_lexicon_ids("existing");
+  stored.set_use_live_conversion(true);
+  stored.set_use_dictionary_suggest(true);
+  stored.set_use_mitsume_unified_ranking(false);
+  stored.set_use_zenz_live_correction(false);
+  // Append the five pre-15 bool tags (1452..1456), opposing main settings.
+  std::string wire = stored.SerializeAsString();
+  wire.append("\xe0\x5a\x00\xe8\x5a\x00\xf0\x5a\x00\xf8\x5a\x01\x80\x5b\x01", 15);
+  ASSERT_OK(FileUtil::SetContents(path, wire));
+  ConfigHandler::SetConfigFileNameForTesting(path);
+  ConfigHandler::Reload();
+  const auto cfg = ConfigHandler::GetCopiedConfig();
+  EXPECT_TRUE(cfg.use_live_backspace_reading());
+  EXPECT_TRUE(cfg.resume_live_conversion_after_backspace());
+  EXPECT_FALSE(cfg.has_live_backspace_delay_msec());
+  EXPECT_EQ(cfg.live_backspace_delay_msec(), 700);
+  EXPECT_TRUE(cfg.use_live_conversion());
+  EXPECT_TRUE(cfg.use_dictionary_suggest());
+  EXPECT_FALSE(cfg.use_mitsume_unified_ranking());
+  EXPECT_FALSE(cfg.use_zenz_live_correction());
+  EXPECT_EQ(cfg.local_lexicon_ids_size(), 0);
+  EXPECT_EQ(cfg.disabled_local_lexicon_ids_size(), 1);
+}
+
+TEST_F(ConfigHandlerTest, Phase13BrokenProfileHasNoLinks) {
+  TempDirectory dir = testing::MakeTempDirectoryOrDie();
+  const auto path = FileUtil::JoinPath(dir.path(), "invalid.db");
+  ASSERT_OK(FileUtil::SetContents(path, std::string(1, '\x80')));
+  ConfigHandler::SetConfigFileNameForTesting(path);
+  ConfigHandler::Reload();
+  const Config cfg = ConfigHandler::GetCopiedConfig();
+  EXPECT_EQ(cfg.local_lexicon_ids_size(), 0);
+  EXPECT_EQ(cfg.disabled_local_lexicon_ids_size(), 0);
+  EXPECT_EQ(cfg.local_lexicon_defaults_size(), 0);
+}
+
+Config::LocalLexiconDefault ExampleLink() {
+  Config::LocalLexiconDefault rule;
+  rule.set_id("alpha");
+  rule.set_file_path("C:\\folder\\sample.txt");
+  rule.set_mode("normal");
+  rule.set_text_format("msime");
+  rule.set_charset("sjis");
+  rule.set_display_name("例");
+  return rule;
+}
+
+TEST_F(ConfigHandlerTest, Phase13RegisterActiveAndRejectDuplicates) {
+  Config cfg;
+  ASSERT_TRUE(RegisterLinkedLexicon(&cfg, ExampleLink()));
+  ASSERT_EQ(cfg.local_lexicon_ids_size(), 1);
+  EXPECT_EQ(cfg.local_lexicon_ids(0), "alpha");
+  EXPECT_EQ(cfg.disabled_local_lexicon_ids_size(), 0);
+  const auto saved = cfg.SerializeAsString();
+  EXPECT_FALSE(RegisterLinkedLexicon(&cfg, ExampleLink()));
+  EXPECT_EQ(cfg.SerializeAsString(), saved);
+  EXPECT_FALSE(ChangeLexicon(&cfg, "alpha", LexiconChange::kEnable));
+  EXPECT_FALSE(ChangeLexicon(&cfg, "missing", LexiconChange::kUnlink));
+  EXPECT_EQ(cfg.SerializeAsString(), saved);
+}
+
+TEST_F(ConfigHandlerTest, Phase13RegistrationLimitIsAtomic) {
+  Config cfg;
+  for (int i = 0; i < kMaxLocalLexicons; ++i)
+    cfg.add_disabled_local_lexicon_ids(std::to_string(i));
+  const auto saved = cfg.SerializeAsString();
+  EXPECT_FALSE(RegisterLinkedLexicon(&cfg, ExampleLink()));
+  EXPECT_EQ(cfg.SerializeAsString(), saved);
+}
+
+TEST_F(ConfigHandlerTest, Phase13ToggleRetainsMetadataAndModels) {
+  Config cfg;
+  cfg.set_use_mitsume_unified_ranking(true);
+  cfg.set_use_zenz_live_correction(false);
+  cfg.add_local_lexicon_ids("beta");
+  const auto rule = ExampleLink();
+  ASSERT_TRUE(RegisterLinkedLexicon(&cfg, rule));
+  ASSERT_TRUE(ChangeLexicon(&cfg, "alpha", LexiconChange::kDisable));
+  ASSERT_EQ(cfg.disabled_local_lexicon_ids_size(), 1);
+  EXPECT_EQ(cfg.disabled_local_lexicon_ids(0), "alpha");
+  ASSERT_EQ(cfg.local_lexicon_ids_size(), 1);
+  EXPECT_EQ(cfg.local_lexicon_ids(0), "beta");
+  ASSERT_TRUE(ChangeLexicon(&cfg, "alpha", LexiconChange::kEnable));
+  ASSERT_NE(LexiconRule(cfg, "alpha"), nullptr);
+  EXPECT_EQ(LexiconRule(cfg, "alpha")->SerializeAsString(), rule.SerializeAsString());
+  EXPECT_TRUE(cfg.use_mitsume_unified_ranking());
+  EXPECT_FALSE(cfg.use_zenz_live_correction());
+}
+
+TEST_F(ConfigHandlerTest, Phase13ChangeAllDefaultsWithoutRewritingSource) {
+  Config cfg;
+  ASSERT_TRUE(RegisterLinkedLexicon(&cfg, ExampleLink()));
+  ASSERT_TRUE(ChangeLexicon(&cfg, "alpha", LexiconChange::kDisable));
+  for (const auto mode : kLexiconModes) {
+    ASSERT_TRUE(ChangeLexicon(&cfg, "alpha", LexiconChange::kDefault, mode));
+    EXPECT_EQ(LexiconMode(cfg, "alpha"), mode);
+    ASSERT_TRUE(ValidLocalLexicons(cfg));
+    ASSERT_NE(LexiconRule(cfg, "alpha"), nullptr);
+    EXPECT_EQ(LexiconRule(cfg, "alpha")->file_path(), ExampleLink().file_path());
+    EXPECT_EQ(LexiconRule(cfg, "alpha")->charset(), "sjis");
+    EXPECT_EQ(cfg.local_lexicon_ids_size(), 0);
+  }
+  const auto saved = cfg.SerializeAsString();
+  EXPECT_FALSE(ChangeLexicon(&cfg, "alpha", LexiconChange::kDefault, "unknown"));
+  EXPECT_EQ(cfg.SerializeAsString(), saved);
+}
+
+TEST_F(ConfigHandlerTest, Phase13UnlinkOnlySelectedRuleAndId) {
+  Config cfg;
+  cfg.add_local_lexicon_ids("legacy");
+  ASSERT_TRUE(RegisterLinkedLexicon(&cfg, ExampleLink()));
+  ASSERT_TRUE(ChangeLexicon(&cfg, "legacy", LexiconChange::kDefault, "suppress"));
+  ASSERT_TRUE(ChangeLexicon(&cfg, "alpha", LexiconChange::kDisable));
+  ASSERT_TRUE(ChangeLexicon(&cfg, "alpha", LexiconChange::kUnlink));
+  EXPECT_EQ(LexiconRule(cfg, "alpha"), nullptr);
+  EXPECT_EQ(LexiconMode(cfg, "legacy"), "suppress");
+  EXPECT_EQ(cfg.disabled_local_lexicon_ids_size(), 0);
+  ASSERT_TRUE(ChangeLexicon(&cfg, "legacy", LexiconChange::kUnlink));
+  EXPECT_EQ(cfg.local_lexicon_ids_size(), 0);
+  EXPECT_EQ(cfg.local_lexicon_defaults_size(), 0);
+  EXPECT_TRUE(ValidLocalLexicons(cfg));
+}
+
+TEST_F(ConfigHandlerTest, Phase14LinkMetadata) {
+  Config cfg;
+  auto rule = ExampleLink();
+  rule.set_text_format("mozc");
+  rule.set_missing_pos("固有名詞");
+  ASSERT_TRUE(RegisterLinkedLexicon(&cfg, rule));
+  ASSERT_TRUE(ChangeLexicon(&cfg, rule.id(), LexiconChange::kDisable));
+  ASSERT_TRUE(ChangeLexicon(&cfg, rule.id(), LexiconChange::kEnable));
+  Config copy;
+  ASSERT_TRUE(copy.ParseFromString(cfg.SerializeAsString()));
+  ASSERT_NE(LexiconRule(copy, rule.id()), nullptr);
+  EXPECT_EQ(LexiconRule(copy, rule.id())->missing_pos(), "固有名詞");
+  copy.mutable_local_lexicon_defaults(0)->set_text_format("atok");
+  EXPECT_FALSE(ValidLocalLexicons(copy));
+}
+
+TEST_F(ConfigHandlerTest, Phase14ExistingCharset) {
+  Config cfg;
+  auto* option = cfg.add_external_dictionary_source_options();
+  EXPECT_FALSE(option->has_charset());
+  EXPECT_EQ(option->charset(), "utf8");
+  option->set_charset("auto");
+  Config copy;
+  ASSERT_TRUE(copy.ParseFromString(cfg.SerializeAsString()));
+  EXPECT_EQ(copy.external_dictionary_source_options(0).charset(), "auto");
+}
+
+TEST_F(ConfigHandlerTest, Phase12FileRegistrationRoundTrip) {
+  Config cfg, copy, reset;
+  cfg.add_local_lexicon_ids("example");
+  auto* rule = cfg.add_local_lexicon_defaults();
+  rule->set_id("example");
+  rule->set_mode("normal");
+  rule->set_file_path("C:\\folder\\辞書.txt");
+  rule->set_text_format("mozc");
+  EXPECT_FALSE(ValidLocalLexicons(cfg));
+  rule->set_charset("utf8");
+  ASSERT_TRUE(ValidLocalLexicons(cfg));
+  CopyLocalLexicons(cfg, &copy);
+  ResetLocalLexicons(copy, &reset);
+  ASSERT_TRUE(ValidLocalLexicons(reset));
+  EXPECT_EQ(reset.local_lexicon_ids_size(), 0);
+  ASSERT_EQ(reset.disabled_local_lexicon_ids_size(), 1);
+  ASSERT_NE(LexiconRule(reset, "example"), nullptr);
+  EXPECT_EQ(LexiconRule(reset, "example")->file_path(), rule->file_path());
+  rule->set_charset("unknown");
+  EXPECT_FALSE(ValidLocalLexicons(cfg));
+  rule->clear_file_path();
+  EXPECT_FALSE(ValidLocalLexicons(cfg));
+}
+
+TEST_F(ConfigHandlerTest, Phase11DefaultValidationAndReset) {
+  Config cfg, copy, reset;
+  cfg.add_local_lexicon_ids("one");
+  cfg.add_disabled_local_lexicon_ids("two");
+  EXPECT_EQ(LexiconMode(cfg, "one"), "normal");
+  auto* first = cfg.add_local_lexicon_defaults();
+  first->set_id("one");
+  first->set_mode("pin");
+  auto* second = cfg.add_local_lexicon_defaults();
+  second->set_id("two");
+  second->set_mode("suppress");
+  ASSERT_TRUE(ValidLocalLexicons(cfg));
+  CopyLocalLexicons(cfg, &copy);
+  ResetLocalLexicons(copy, &reset);
+  ASSERT_TRUE(ValidLocalLexicons(reset));
+  EXPECT_EQ(reset.local_lexicon_ids_size(), 0);
+  EXPECT_EQ(LexiconMode(reset, "one"), "pin");
+  EXPECT_EQ(LexiconMode(reset, "two"), "suppress");
+  second->set_id("one");
+  EXPECT_FALSE(ValidLocalLexicons(cfg));
+  second->set_id("orphan");
+  EXPECT_FALSE(ValidLocalLexicons(cfg));
+  second->set_id("two");
+  second->set_mode("other");
+  EXPECT_FALSE(ValidLocalLexicons(cfg));
+}
+
+TEST_F(ConfigHandlerTest, Phase11CatalogCopyAndResetDoNotEnableModels) {
+  Config cfg, copy;
+  cfg.add_local_lexicon_ids("sample");
+  cfg.set_use_live_conversion(true);
+  cfg.set_use_mitsume_unified_ranking(true);
+  cfg.set_use_zenz_live_correction(true);
+  copy.set_use_live_conversion(false);
+  copy.set_use_mitsume_unified_ranking(false);
+  copy.set_use_zenz_live_correction(false);
+  CopyLocalLexicons(cfg, &copy);
+  EXPECT_EQ(copy.local_lexicon_ids_size(), 1);
+  EXPECT_FALSE(copy.use_live_conversion());
+  EXPECT_FALSE(copy.use_mitsume_unified_ranking());
+  EXPECT_FALSE(copy.use_zenz_live_correction());
+  ResetLocalLexicons(cfg, &copy);
+  EXPECT_EQ(copy.disabled_local_lexicon_ids_size(), 1);
+  EXPECT_FALSE(copy.use_live_conversion());
+  EXPECT_FALSE(copy.use_mitsume_unified_ranking());
+  EXPECT_FALSE(copy.use_zenz_live_correction());
+}
+
+TEST_F(ConfigHandlerTest, LexiconSplitCatalogAndLimits) {
+  Config cfg;
+  for (int i = 0; i < 16; ++i) {
+    if (i < 8) cfg.add_local_lexicon_ids(std::to_string(i));
+    else cfg.add_disabled_local_lexicon_ids(std::to_string(i));
+  }
+  EXPECT_TRUE(ValidLocalLexicons(cfg));
+  cfg.add_disabled_local_lexicon_ids("extra");
+  EXPECT_FALSE(ValidLocalLexicons(cfg));
+  cfg.clear_disabled_local_lexicon_ids();
+  cfg.add_disabled_local_lexicon_ids("0");
+  EXPECT_FALSE(ValidLocalLexicons(cfg));
+  cfg.set_disabled_local_lexicon_ids(0, "../other");
+  EXPECT_FALSE(ValidLocalLexicons(cfg));
+}
+
+TEST_F(ConfigHandlerTest, LexiconCatalogIsIndependentOfPrivacyAndSuggest) {
+  Config cfg, draft;
+  cfg.set_use_dictionary_suggest(false);
+  draft.set_use_dictionary_suggest(true);
+  CopyLocalLexicons(cfg, &draft);
+  EXPECT_TRUE(draft.use_dictionary_suggest());
+  ResetLocalLexicons(draft, &cfg);
+  EXPECT_FALSE(cfg.use_dictionary_suggest());
+  cfg.set_presentation_mode(true);
+  EXPECT_TRUE(LocalLexiconsPaused(cfg));
+  cfg.set_presentation_mode(false);
+  cfg.set_use_live_conversion(true);
+  cfg.set_use_mitsume_unified_ranking(true);
+  cfg.set_use_zenz_live_correction(true);
+  EXPECT_FALSE(LocalLexiconsPaused(cfg));
+  cfg.set_incognito_mode(true);
+  EXPECT_TRUE(LocalLexiconsPaused(cfg));
+}
+
+TEST_F(ConfigHandlerTest, LexiconResetKeepsRegistrationsInactive) {
+  Config cfg, restored;
+  cfg.add_local_lexicon_ids("medical");
+  cfg.add_disabled_local_lexicon_ids("it");
+  restored.set_external_dictionary_path("independent.tsv");
+  ResetLocalLexicons(cfg, &restored);
+  EXPECT_EQ(restored.local_lexicon_ids_size(), 0);
+  ASSERT_EQ(restored.disabled_local_lexicon_ids_size(), 2);
+  EXPECT_EQ(restored.disabled_local_lexicon_ids(1), "medical");
+  EXPECT_EQ(restored.external_dictionary_path(), "independent.tsv");
+  Config loaded;
+  ASSERT_TRUE(loaded.ParseFromString(restored.SerializeAsString()));
+  EXPECT_TRUE(ValidLocalLexicons(loaded));
+  EXPECT_EQ(loaded.disabled_local_lexicon_ids(0), "it");
+}
+
 constexpr uint32_t kExpectedMozkeyDirectCommitKey =
     Config::DIRECT_COMMIT_KUTEN |
     Config::DIRECT_COMMIT_TOUTEN |
@@ -134,9 +538,12 @@ constexpr uint32_t kExpectedMozkeyDirectCommitKey =
     Config::DIRECT_COMMIT_OPEN_BRACKET |
     Config::DIRECT_COMMIT_CLOSE_BRACKET;
 
+constexpr bool kExpectMitsume = false;
+
 void SetMozkeyProductDefaultsForTesting(Config* config) {
   config->set_use_live_conversion(false);
-  config->set_show_live_conversion_ruby_window(true);
+  config->set_use_live_backspace_reading(true);
+  config->set_resume_live_conversion_after_backspace(true);
   config->set_show_candidate_window_on_initial_conversion(true);
   config->set_use_direct_commit(false);
   config->set_use_auto_conversion(false);
@@ -173,10 +580,18 @@ void SetMozkeyProductDefaultsForTesting(Config* config) {
 }
 
 void ExpectMozkeyProductDefaults(const Config& config) {
+  EXPECT_EQ(config.mitsume_model(), kDefaultMitsumeModel);
+  EXPECT_EQ(config.has_use_mitsume_unified_ranking(), kExpectMitsume);
+  EXPECT_EQ(config.use_mitsume_unified_ranking(), kExpectMitsume);
   EXPECT_FALSE(config.use_live_conversion());
   EXPECT_EQ(config.live_conversion_delay_msec(), 228);
+  EXPECT_FALSE(config.candidate_window_presentation().fixed_pages());
+  EXPECT_EQ(config.candidate_window_presentation().scroll_margin(), 1u);
   EXPECT_EQ(config.live_conversion_min_key_length(), 2);
-  EXPECT_TRUE(config.show_live_conversion_ruby_window());
+  EXPECT_TRUE(config.use_live_backspace_reading());
+  EXPECT_TRUE(config.resume_live_conversion_after_backspace());
+  EXPECT_EQ(config.live_backspace_delay_msec(), 700u);
+  EXPECT_FALSE(config.show_live_conversion_ruby_window());
   EXPECT_TRUE(config.show_candidate_window_on_initial_conversion());
 
   EXPECT_TRUE(config.has_use_direct_commit());
@@ -247,6 +662,22 @@ TEST_F(ConfigHandlerTest, DisplayRefreshIgnoresOnlyGeneratedMetadata) {
   committed.clear_use_emoji_conversion();
   committed.set_custom_roman_table("a\tあ\n");
   EXPECT_TRUE(ConfigHandler::RequiresDisplayRefresh(requested, committed));
+}
+
+TEST_F(ConfigHandlerTest, CommitOnCandidateShortcutRoundTrip) {
+  TempDirectory temp_dir = testing::MakeTempDirectoryOrDie();
+  ConfigHandler::SetConfigFileNameForTesting(
+      FileUtil::JoinPath(temp_dir.path(), "candidate_shortcut.db"));
+  ConfigHandler::Reload();
+  Config config = ConfigHandler::GetCopiedConfig();
+  EXPECT_FALSE(config.commit_on_candidate_shortcut());
+  for (bool enabled : {true, false}) {
+    config.set_commit_on_candidate_shortcut(enabled);
+    ConfigHandler::SetConfig(config);
+    ConfigHandler::Reload();
+    EXPECT_EQ(ConfigHandler::GetCopiedConfig().commit_on_candidate_shortcut(),
+              enabled);
+  }
 }
 
 TEST_F(ConfigHandlerTest, PreserveLearningOnCommitUndoRoundTrip) {
@@ -1086,6 +1517,38 @@ TEST_F(ConfigHandlerTest, SpaceProductDefaultsPreserveExistingLivePreferences) {
   ExpectMozkeyProductDefaults(ConfigHandler::GetCopiedConfig());
 }
 
+TEST_F(ConfigHandlerTest, MitsumeProductDefaultAndExplicitPreferences) {
+  TempDirectory temp_dir = testing::MakeTempDirectoryOrDie();
+  const std::string file =
+      FileUtil::JoinPath(temp_dir.path(), "mitsume_config.db");
+  ConfigHandler::SetConfigFileNameForTesting(file);
+  ConfigHandler::Reload();
+  // Legacy profiles can have no ranking field. Raw request defaults stay off.
+  EXPECT_FALSE(Config().use_mitsume_unified_ranking());
+  Config legacy;
+  legacy.set_use_zenz_live_correction(false);
+  {
+    std::ofstream out(file, std::ios::binary);
+    ASSERT_TRUE(legacy.SerializeToOstream(&out));
+  }
+  ConfigHandler::Reload();
+  Config config = ConfigHandler::GetCopiedConfig();
+  EXPECT_EQ(config.use_mitsume_unified_ranking(), kExpectMitsume);
+  EXPECT_FALSE(config.use_zenz_live_correction());
+  for (bool enabled : {false, true, false}) {
+    config.set_use_mitsume_unified_ranking(enabled);
+    ASSERT_TRUE(ConfigHandler::SetConfig(config));
+    ConfigHandler::Reload();
+    config = ConfigHandler::GetCopiedConfig();
+    EXPECT_TRUE(config.has_use_mitsume_unified_ranking());
+    EXPECT_EQ(config.use_mitsume_unified_ranking(), enabled);
+    EXPECT_FALSE(config.use_zenz_live_correction());
+  }
+  ASSERT_TRUE(ConfigHandler::SetConfig(ConfigHandler::GetProductDefaultConfig()));
+  ConfigHandler::Reload();
+  ExpectMozkeyProductDefaults(ConfigHandler::GetCopiedConfig());
+}
+
 TEST_F(ConfigHandlerTest, PunctuationConversionOverridesLiveConversion) {
   TempDirectory temp_dir = testing::MakeTempDirectoryOrDie();
   const std::string config_file =
@@ -1176,7 +1639,10 @@ TEST_F(ConfigHandlerTest, MozkeyProductDefaultsPreserveExplicitSettings) {
 
   Config input;
   input.set_use_live_conversion(false);
-  input.set_show_live_conversion_ruby_window(false);
+  input.set_use_live_backspace_reading(false);
+  input.set_resume_live_conversion_after_backspace(false);
+  input.set_live_backspace_delay_msec(1000);
+  input.set_show_live_conversion_ruby_window(true);
   input.set_show_candidate_window_on_initial_conversion(false);
   input.set_use_direct_commit(false);
   input.set_direct_commit_key(0);
@@ -1207,7 +1673,10 @@ TEST_F(ConfigHandlerTest, MozkeyProductDefaultsPreserveExplicitSettings) {
   const Config output = ConfigHandler::GetCopiedConfig();
 
   EXPECT_FALSE(output.use_live_conversion());
-  EXPECT_FALSE(output.show_live_conversion_ruby_window());
+  EXPECT_FALSE(output.use_live_backspace_reading());
+  EXPECT_FALSE(output.resume_live_conversion_after_backspace());
+  EXPECT_EQ(output.live_backspace_delay_msec(), 1000u);
+  EXPECT_TRUE(output.show_live_conversion_ruby_window());
   EXPECT_FALSE(output.show_candidate_window_on_initial_conversion());
   EXPECT_FALSE(output.use_direct_commit());
   EXPECT_EQ(output.direct_commit_key(), 0);
@@ -1917,6 +2386,55 @@ TEST_F(ConfigHandlerTest, EnglishFeatureUpgradeDefaultAndExplicitChoices) {
   }
 }
 
+TEST_F(ConfigHandlerTest, EnglishManagedCatalogRollback) {
+  using Entry = Config::EnglishInputException;
+  TempDirectory dir = testing::MakeTempDirectoryOrDie();
+  for (bool sync : {false, true}) {
+    ConfigHandler::SetConfigFileNameForTesting(FileUtil::JoinPath(
+        dir.path(), sync ? "managed.db" : "frozen.db"));
+    Config cfg;
+    cfg.set_enable_english_input_exceptions(true);
+    cfg.set_auto_update_english_presets(sync);
+    cfg.add_suppressed_english_preset_ids("github");
+    const auto add = [&](const char* key, const char* value, bool managed) {
+      auto* row = cfg.add_english_input_exceptions();
+      row->set_input(key);
+      row->set_preferred(value);
+      row->set_behavior(Entry::AUTO_ASCII);
+      row->set_enabled(managed);
+      if (managed) row->set_system_preset_id(key);
+    };
+    add("vnc", "VNC", true);
+    add("amd", "AMD", true);
+    add("iphone", "MyPhone", false);
+    add("visualstudio", "My Studio", false);
+    ConfigHandler::SetConfig(cfg);
+    ConfigHandler::Reload();
+    const Config saved = ConfigHandler::GetCopiedConfig();
+    int removed = 0, restored = 0, custom = 0;
+    for (const auto& e : saved.english_input_exceptions()) {
+      EXPECT_NE(e.input(), "github");
+      if (e.input() == "vnc") ++removed;
+      if (e.input() == "amd") {
+        ++restored;
+        EXPECT_EQ(e.behavior(), sync ? Entry::CANDIDATE_ONLY : Entry::AUTO_ASCII);
+      }
+      if (e.input() == "iphone" || e.input() == "visualstudio") {
+        ++custom;
+        EXPECT_TRUE(e.system_preset_id().empty());
+        EXPECT_FALSE(e.enabled());
+        EXPECT_EQ(e.preferred(), e.input() == "iphone" ? "MyPhone" : "My Studio");
+      }
+    }
+    EXPECT_EQ(removed, sync ? 0 : 1);
+    EXPECT_EQ(restored, 1);
+    EXPECT_EQ(custom, 2);
+    EXPECT_EQ(saved.auto_update_english_presets(), sync);
+    ASSERT_EQ(saved.suppressed_english_preset_ids_size(), 1);
+    EXPECT_EQ(saved.suppressed_english_preset_ids(0), "github");
+  }
+}
+
 TEST_F(ConfigHandlerTest, EnglishPresetsDefaultOnAndCatalogIsConservative) {
   const Config defaults = ConfigHandler::GetProductDefaultConfig();
   EXPECT_TRUE(defaults.enable_english_input_exceptions());
@@ -2036,6 +2554,64 @@ TEST_F(ConfigHandlerTest, EnglishPresetDeletionAndAutoUpdateOff) {
   ConfigHandler::SetConfig(restored);
   EXPECT_EQ(ConfigHandler::GetCopiedConfig().english_input_exceptions_size(),
             baseline - 1);
+}
+
+TEST_F(ConfigHandlerTest, CandidatePresentationDefaultsAndPersistence) {
+  using Presentation = Config::CandidatePresentation;
+  Config config;
+  EXPECT_FALSE(config.has_candidate_window_presentation());
+  EXPECT_FALSE(config.has_suggest_window_presentation());
+  EXPECT_EQ(config.candidate_window_custom_corner_radius(), 13u);
+  EXPECT_EQ(config.suggest_window_custom_corner_radius(), 9u);
+  EXPECT_EQ(config.ruby_window_custom_corner_radius(), 16u);
+  EXPECT_EQ(config.ruby_window_vertical_padding(), 4u);
+  // Explicitly saved old corner values must not be migrated by default changes.
+  config.set_candidate_window_custom_corner_radius(6);
+  config.set_suggest_window_custom_corner_radius(6);
+  config.set_ruby_window_custom_corner_radius(9);
+  config.set_ruby_window_vertical_padding(6);
+  EXPECT_EQ(config.candidate_window_presentation().spacing_adjustment(), 0);
+  EXPECT_EQ(config.suggest_window_presentation().selection_style(),
+            Presentation::SELECTION_ACCENT);
+  EXPECT_FALSE(config.candidate_window_presentation().has_selection_color());
+  auto* candidate = config.mutable_candidate_window_presentation();
+  candidate->set_spacing_adjustment(5);
+  candidate->set_scroll_margin(0);
+  config.set_live_conversion_delay_msec(3000);
+  candidate->set_selection_style(Presentation::SELECTION_OUTLINE);
+  candidate->set_selection_color(0);  // Explicit black, not theme-following.
+  auto* suggestion = config.mutable_suggest_window_presentation();
+  suggestion->set_spacing_adjustment(-2);
+  suggestion->set_selection_style(Presentation::SELECTION_BACKGROUND);
+  ConfigHandler::SetConfig(config);
+  ConfigHandler::Reload();
+  Config restored = ConfigHandler::GetCopiedConfig();
+  EXPECT_EQ(restored.candidate_window_custom_corner_radius(), 6u);
+  EXPECT_EQ(restored.suggest_window_custom_corner_radius(), 6u);
+  EXPECT_EQ(restored.ruby_window_custom_corner_radius(), 9u);
+  EXPECT_EQ(restored.ruby_window_vertical_padding(), 6u);
+  EXPECT_EQ(restored.candidate_window_presentation().SerializeAsString(),
+            candidate->SerializeAsString());
+  EXPECT_EQ(restored.suggest_window_presentation().SerializeAsString(),
+            suggestion->SerializeAsString());
+  EXPECT_TRUE(restored.candidate_window_presentation().has_scroll_margin());
+  EXPECT_EQ(restored.candidate_window_presentation().scroll_margin(), 0u);
+  EXPECT_EQ(restored.live_conversion_delay_msec(), 3000u);
+  EXPECT_TRUE(restored.candidate_window_presentation().has_selection_color());
+  EXPECT_EQ(restored.candidate_window_presentation().selection_color(), 0u);
+  EXPECT_FALSE(restored.suggest_window_presentation().has_selection_color());
+  restored.clear_candidate_window_presentation();
+  restored.clear_suggest_window_presentation();
+  restored.clear_ruby_window_custom_corner_radius();
+  restored.clear_ruby_window_vertical_padding();
+  ConfigHandler::SetConfig(restored);
+  ConfigHandler::Reload();
+  restored = ConfigHandler::GetCopiedConfig();
+  EXPECT_FALSE(restored.has_candidate_window_presentation());
+  EXPECT_EQ(restored.candidate_window_presentation().scroll_margin(), 1u);
+  EXPECT_FALSE(restored.has_suggest_window_presentation());
+  EXPECT_EQ(restored.ruby_window_custom_corner_radius(), 16u);
+  EXPECT_EQ(restored.ruby_window_vertical_padding(), 4u);
 }
 
 }  // namespace

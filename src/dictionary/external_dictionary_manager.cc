@@ -1,8 +1,13 @@
 // Copyright 2026 Mozkey contributors.
 #include "dictionary/external_dictionary_manager.h"
 
+#if defined(__linux__)
+#include <sys/stat.h>
+#endif
+
 #include <algorithm>
 #include <chrono>
+#include <ios>
 #include <memory>
 #include <string>
 #include <unordered_set>
@@ -13,13 +18,15 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "base/file_stream.h"
 #include "base/file_util.h"
 #include "base/strings/unicode.h"
+#include "dictionary/dictionary_encoding.h"
 
 namespace mozc::dictionary {
 namespace {
 constexpr size_t kMaxSources = 32;
-constexpr size_t kMaxFileBytes = 16 * 1024 * 1024;
+constexpr size_t kMaxFileBytes = kMaxCandidateBytes;
 constexpr size_t kMaxEntries = 200000;
 constexpr size_t kMaxValuesPerKey = 64;
 constexpr size_t kMaxKeyBytes = 256;
@@ -28,6 +35,48 @@ constexpr size_t kMinPrefixCodePoints = 3;
 constexpr size_t kMaxPrefixResults = 10;
 constexpr size_t kMaxPrefixValueVisits = 256;
 constexpr auto kFullReadInterval = std::chrono::seconds(30);
+
+#if !defined(_WIN32) && !defined(__APPLE__)
+#if defined(__linux__)
+// An atomic replacement can preserve both mtime and size. Match the
+// POSIX stamp layout used in local_lexicon_file.cc in a single stat call.
+absl::StatusOr<LocalLexiconFile::Stamp> CandidateStamp(const std::string& path) {
+  struct stat info {};
+  if (::stat(path.c_str(), &info) != 0) {
+    return absl::UnavailableError("Cannot stat external TSV");
+  }
+  return LocalLexiconFile::Stamp{
+      static_cast<uint64_t>(info.st_size), static_cast<uint64_t>(info.st_dev),
+      static_cast<uint64_t>(info.st_ino),
+      static_cast<uint64_t>(info.st_mtim.tv_sec),
+      static_cast<uint64_t>(info.st_mtim.tv_nsec),
+      static_cast<uint64_t>(info.st_ctim.tv_sec) * 1000000000ULL +
+          static_cast<uint64_t>(info.st_ctim.tv_nsec)};
+}
+#else
+auto CandidateStamp(const std::string& path) {
+  return FileUtil::GetModificationTime(path);
+}
+#endif
+
+// Bound the allocation on the same stream we read. A concurrent resize
+// must not replace the previous good dictionary with a truncated prefix.
+absl::StatusOr<std::string> ReadCandidateFile(const std::string& path) {
+  InputFileStream in(path, std::ios::binary);
+  in.seekg(0, std::ios::end);
+  const std::streamoff length = in.tellg();
+  if (!in || length < 0) return absl::UnavailableError("Cannot size external TSV");
+  if (length > static_cast<std::streamoff>(kMaxFileBytes))
+    return absl::ResourceExhaustedError("External TSV exceeds 16 MiB");
+  in.seekg(0, std::ios::beg);
+  std::string bytes(static_cast<size_t>(length), '\0');
+  if (!in.read(bytes.data(), static_cast<std::streamsize>(length)) ||
+      in.peek() != std::char_traits<char>::eof() || in.bad())
+    return absl::AbortedError("External TSV changed during read");
+  return bytes;
+}
+
+#endif
 
 bool IsValidField(absl::string_view field, size_t maximum_bytes) {
   if (field.empty() || field.size() > maximum_bytes ||
@@ -83,8 +132,7 @@ void ExternalDictionaryManager::SetSources(std::vector<SourceSpec> sources) {
     bool unchanged = normalized.size() == sources_.size();
     if (unchanged) {
       for (size_t i = 0; i < normalized.size(); ++i) {
-        if (sources_[i].path != normalized[i].path ||
-            sources_[i].allow_prefix != normalized[i].allow_prefix) {
+        if (sources_[i] != normalized[i]) {
           unchanged = false;
           break;
         }
@@ -99,13 +147,14 @@ void ExternalDictionaryManager::SetSources(std::vector<SourceSpec> sources) {
     for (const SourceSpec& spec : normalized) {
       auto it = std::find_if(sources_.begin(), sources_.end(),
                              [&spec](const Source& s) {
-                               return s.path == spec.path;
+                               return s.path == spec.path && s.charset == spec.charset;
                              });
       if (it != sources_.end()) {
         next.push_back(std::move(*it));
       } else {
         Source source;
         source.path = spec.path;
+        source.charset = spec.charset;
         next.push_back(std::move(source));
       }
       next.back().allow_prefix = spec.allow_prefix;
@@ -131,41 +180,56 @@ std::vector<std::string> ExternalDictionaryManager::LookupExact(
 }
 
 std::vector<std::string> ExternalDictionaryManager::Snapshot::LookupPrefix(
-    absl::string_view key) const {
-  if (prefix_entries.empty() || !IsValidField(key, kMaxKeyBytes)) return {};
-  size_t code_points = 0;
-  for (unsigned char c : key) {
-    if ((c & 0xc0) != 0x80) ++code_points;
-  }
-  if (code_points < kMinPrefixCodePoints) return {};
-
+    absl::string_view key, absl::string_view secondary_key) const {
+  if (prefix_entries.empty()) return {};
   std::vector<std::string> result;
   const auto exact = entries.find(std::string(key));
-  auto it = std::lower_bound(
-      prefix_entries.begin(), prefix_entries.end(), key,
-      [](const PrefixEntry& entry, absl::string_view prefix) {
-        return absl::string_view(entry.key) < prefix;
-      });
+  const auto secondary_exact = entries.find(std::string(secondary_key));
   size_t visits = 0;
-  for (; it != prefix_entries.end() &&
-         absl::string_view(it->key).starts_with(key); ++it) {
-    if (absl::string_view(it->key) == key) continue;
-    const auto& values = entries.at(it->key);
-    for (size_t index : it->value_indices) {
-      if (visits == kMaxPrefixValueVisits) return result;
-      ++visits;
-      const std::string& value = values[index];
-      if (exact != entries.end() &&
-          std::find(exact->second.begin(), exact->second.end(), value) !=
-              exact->second.end()) {
-        continue;
-      }
-      if (std::find(result.begin(), result.end(), value) != result.end()) {
-        continue;
-      }
-      result.push_back(value);
-      if (result.size() == kMaxPrefixResults) return result;
+  const auto contains_exact = [&](const std::string& value) {
+    return (exact != entries.end() &&
+            std::find(exact->second.begin(), exact->second.end(), value) !=
+                exact->second.end()) ||
+           (secondary_exact != entries.end() &&
+            std::find(secondary_exact->second.begin(),
+                      secondary_exact->second.end(), value) !=
+                secondary_exact->second.end());
+  };
+  const auto append_prefix = [&](absl::string_view query) {
+    if (visits == kMaxPrefixValueVisits || result.size() == kMaxPrefixResults ||
+        !IsValidField(query, kMaxKeyBytes)) {
+      return;
     }
+    size_t code_points = 0;
+    for (unsigned char c : query) {
+      if ((c & 0xc0) != 0x80) ++code_points;
+    }
+    if (code_points < kMinPrefixCodePoints) return;
+    auto it = std::lower_bound(
+        prefix_entries.begin(), prefix_entries.end(), query,
+        [](const PrefixEntry& entry, absl::string_view prefix) {
+          return absl::string_view(entry.key) < prefix;
+        });
+    for (; it != prefix_entries.end() &&
+           absl::string_view(it->key).starts_with(query); ++it) {
+      if (absl::string_view(it->key) == query) continue;
+      const auto& values = entries.at(it->key);
+      for (size_t index : it->value_indices) {
+        if (visits == kMaxPrefixValueVisits) return;
+        ++visits;
+        const std::string& value = values[index];
+        if (contains_exact(value) ||
+            std::find(result.begin(), result.end(), value) != result.end()) {
+          continue;
+        }
+        result.push_back(value);
+        if (result.size() == kMaxPrefixResults) return;
+      }
+    }
+  };
+  append_prefix(key);
+  if (!secondary_key.empty() && secondary_key != key) {
+    append_prefix(secondary_key);
   }
   return result;
 }
@@ -173,6 +237,20 @@ std::vector<std::string> ExternalDictionaryManager::Snapshot::LookupPrefix(
 ExternalDictionaryManager::Status ExternalDictionaryManager::GetStatus() const {
   std::lock_guard<std::mutex> lock(mu_);
   return status_;
+}
+
+std::vector<ExternalDictionaryManager::SourceReport>
+ExternalDictionaryManager::GetSourceReports(
+    const std::vector<SourceSpec>& expected) const {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (expected.size() != sources_.size()) return {};
+  std::vector<SourceReport> results;
+  results.reserve(sources_.size());
+  for (size_t i = 0; i < sources_.size(); ++i) {
+    if (sources_[i] != expected[i]) return {};
+    results.push_back(sources_[i].report);
+  }
+  return results;
 }
 
 void ExternalDictionaryManager::RebuildSnapshotLocked() {
@@ -254,7 +332,8 @@ void ExternalDictionaryManager::RefreshStatusLocked() {
 }
 
 absl::StatusOr<std::shared_ptr<const ExternalDictionaryManager::Snapshot>>
-ExternalDictionaryManager::ParseTsv(absl::string_view contents) {
+ExternalDictionaryManager::ParseTsv(absl::string_view contents, size_t* bad_line) {
+  *bad_line = 0;
   if (contents.size() > kMaxFileBytes) {
     return absl::ResourceExhaustedError("External TSV exceeds 16 MiB");
   }
@@ -262,7 +341,7 @@ ExternalDictionaryManager::ParseTsv(absl::string_view contents) {
   auto snapshot = std::make_shared<Snapshot>();
   size_t line_number = 0;
   while (!contents.empty()) {
-    ++line_number;
+    *bad_line = ++line_number;
     const size_t end = contents.find('\n');
     absl::string_view line = contents.substr(
         0, end == absl::string_view::npos ? contents.size() : end);
@@ -296,6 +375,7 @@ ExternalDictionaryManager::ParseTsv(absl::string_view contents) {
     values.push_back(v);
     ++snapshot->entry_count;
   }
+  *bad_line = 0;
   return std::shared_ptr<const Snapshot>(std::move(snapshot));
 }
 
@@ -318,56 +398,102 @@ absl::Status ExternalDictionaryManager::PollOnce(bool force_read) {
   absl::Status first_error = absl::OkStatus();
   size_t updated_sources = 0;
   for (Source& source : next) {
-    const auto before_time = FileUtil::GetModificationTime(source.path);
-    if (!before_time.ok()) {
-      source.error = std::string(before_time.status().message());
-      if (first_error.ok()) first_error = before_time.status();
+    auto& diagnostic = source.report;
+    diagnostic.line = 0;
+#if defined(_WIN32) || defined(__APPLE__)
+    const auto now = std::chrono::steady_clock::now();
+    const bool reuse = !force_read && source.error.empty() && source.stamp &&
+                       source.has_full_read && now - source.full_read_at < kFullReadInterval;
+    auto file = ReadDictionaryFile(source.path, reuse ? &*source.stamp : nullptr,
+                                   DictionaryFileUse::kCandidate);
+    if (file.state == LocalLexiconFile::kUnchanged) continue;
+    if (file.state != LocalLexiconFile::kRead) {
+      absl::Status status = absl::UnavailableError("Local candidate file unavailable");
+      diagnostic.problem = Problem::kFile;
+      if (file.state == LocalLexiconFile::kTooLarge) {
+        diagnostic.problem = Problem::kLimit;
+        status = absl::ResourceExhaustedError("External TSV too large");
+      } else if (file.state == LocalLexiconFile::kRetry) {
+        diagnostic.problem = Problem::kChanged;
+        status = absl::AbortedError("External TSV changed during read");
+      }
+      source.error = std::string(status.message());
+      if (first_error.ok()) first_error = status;
+      continue;
+    }
+    auto* contents = &file.bytes;
+    const auto* after_stamp = &file.stamp;
+#else
+    const auto before_stamp = CandidateStamp(source.path);
+    if (!before_stamp.ok()) {
+      diagnostic.problem = Problem::kFile;
+      source.error = std::string(before_stamp.status().message());
+      if (first_error.ok()) first_error = before_stamp.status();
       continue;
     }
     const auto now = std::chrono::steady_clock::now();
-    if (!force_read && source.error.empty() && source.modified_at.has_value() &&
-        *source.modified_at == *before_time && source.has_full_read &&
+    if (!force_read && source.error.empty() && source.stamp.has_value() &&
+        *source.stamp == *before_stamp && source.has_full_read &&
         now - source.full_read_at < kFullReadInterval) {
       continue;
     }
-    const auto contents = FileUtil::GetContents(source.path);
+    auto contents = ReadCandidateFile(source.path);
     if (!contents.ok()) {
+      diagnostic.problem = absl::IsResourceExhausted(contents.status()) ? Problem::kLimit
+                         : absl::IsAborted(contents.status()) ? Problem::kChanged
+                                                               : Problem::kFile;
       source.error = std::string(contents.status().message());
       if (first_error.ok()) first_error = contents.status();
       continue;
     }
-    if (contents->size() > kMaxFileBytes) {
-      const absl::Status err =
-          absl::ResourceExhaustedError("External TSV exceeds 16 MiB");
-      source.error = std::string(err.message());
-      if (first_error.ok()) first_error = err;
-      continue;
-    }
-    const auto after_time = FileUtil::GetModificationTime(source.path);
-    if (!after_time.ok() || *after_time != *before_time) {
+    const auto after_stamp = CandidateStamp(source.path);
+    if (!after_stamp.ok() || *after_stamp != *before_stamp) {
+      diagnostic.problem = Problem::kChanged;
       const absl::Status err =
           absl::AbortedError("External TSV changed during read");
       source.error = std::string(err.message());
       if (first_error.ok()) first_error = err;
       continue;
     }
+#endif
     // Periodic full-byte checks are cheap when the file hasn't changed.
     if (source.has_full_read && source.last_contents &&
         *source.last_contents == *contents) {
-      source.modified_at = *after_time;
+      source.stamp = *after_stamp;
       source.full_read_at = now;
       source.error.clear();
+      diagnostic.problem = Problem::kNone;
       continue;
     }
-    auto parsed = ParseTsv(*contents);
+    // Strict UTF-8 keeps the original zero-copy input path. Decode other
+    // encodings only for new bytes, on this worker, outside either lock.
+    std::string code = source.charset == "auto" ? "" : source.charset;
+    std::string decoded;
+    absl::string_view text = *contents;
+    if (code != "utf8" || text.starts_with("\xff\xfe") || text.starts_with("\xfe\xff")) {
+      if (source.charset.empty() || !DecodeDictionaryBytes(*contents, &code, &decoded)) {
+        diagnostic.problem = Problem::kEncoding;
+        source.error = "Invalid dictionary encoding";
+        if (first_error.ok()) first_error = absl::InvalidArgumentError(source.error);
+        continue;
+      }
+      text = decoded;
+    }
+    size_t line = 0;
+    auto parsed = ParseTsv(text, &line);
     if (!parsed.ok()) {
+      diagnostic.line = line;
+      diagnostic.problem = absl::IsResourceExhausted(parsed.status()) ? Problem::kLimit
+                          : !strings::IsValidUtf8(text) ? Problem::kEncoding
+                                                       : Problem::kFormat;
       source.error = std::string(parsed.status().message());
       if (first_error.ok()) first_error = parsed.status();
       continue;
     }
     source.good = std::move(*parsed);
-    source.last_contents = std::make_shared<const std::string>(*contents);
-    source.modified_at = *after_time;
+    diagnostic = {Problem::kNone, 0, std::move(code), source.good->entry_count, true};
+    source.last_contents = std::make_shared<const std::string>(std::move(*contents));
+    source.stamp = *after_stamp;
     source.full_read_at = now;
     source.has_full_read = true;
     source.error.clear();

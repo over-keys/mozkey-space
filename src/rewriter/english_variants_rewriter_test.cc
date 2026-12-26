@@ -38,6 +38,7 @@
 #include "composer/composer.h"
 #include "composer/english_input_exceptions.h"
 #include "composer/table.h"
+#include "config/config_handler.h"
 #include "converter/attribute.h"
 #include "converter/candidate.h"
 #include "converter/segments.h"
@@ -632,17 +633,130 @@ void AddAllTestEnglishExceptions(config::Config* config) {
   AddTestEnglishException(config, "google", "Google");
 }
 
+
+// Synthetic managed rows exercise collisions independently of shipped defaults.
+void AddCollisionFixtures(config::Config* cfg) {
+  cfg->clear_english_input_exceptions();
+  const auto add = [&](const char* key, const char* value) {
+    auto* row = cfg->add_english_input_exceptions();
+    row->set_input(key);
+    row->set_system_preset_id(key);
+    row->set_preferred(value);
+    row->set_enabled(true);
+    row->set_behavior(config::Config::EnglishInputException::AUTO_ASCII);
+  };
+  add("vnc", "VNC");
+  add("qc", "QC");
+  add("cpu", "CPU");
+  add("pdf", "PDF");
+  add("uwp", "UWP");
+}
+
+// Exercise collisions across syllable boundaries with a minimal custom table.
+TEST_F(EnglishVariantsRewriterTest, ShortPresetPreservesCustomKana) {
+  auto cfg = config::ConfigHandler::GetProductDefaultConfig();
+  AddCollisionFixtures(&cfg);
+  cfg.set_preedit_method(config::Config::ROMAN);
+  cfg.set_enable_english_input_exceptions(true);
+  cfg.set_shift_key_mode_switch(config::Config::OFF);
+  cfg.set_custom_roman_table(
+      "te\tて\nvn\tん\nci\tき\nrq\tりょ\ncu\tく\nq\tよ\n"
+      "cp\tちょう\nu\tう\nsu\tす\ni\tい\npd\tぺん\nfu\tふ\n"
+      "re\tれ\nnn\tん\ndo\tど\n");
+  commands::Request client;
+  struct Example {
+    const char* raw;
+    const char* kana;
+  };
+  const Example examples[] = {{"tevnci", "てんき"},
+                              {"rqcu", "りょく"},
+                              {"cpusui", "ちょううすい"},
+                              {"pdfurenndo", "ぺんふれんど"}};
+  for (bool legacy : {false, true}) {
+    cfg.set_auto_switch_composition_mode(legacy);
+    auto table = std::make_shared<composer::Table>();
+    ASSERT_TRUE(table->InitializeWithRequestAndConfig(client, cfg));
+    for (const auto& example : examples) {
+      SCOPED_TRACE(example.raw);
+      composer::Composer input(table, client, cfg);
+      input.SetConfigSnapshot(std::make_shared<const config::Config>(cfg));
+      for (char ch : std::string(example.raw)) {
+        commands::KeyEvent event;
+        event.set_key_code(ch);
+        ASSERT_TRUE(input.InsertCharacterKeyEvent(event));
+      }
+      EXPECT_EQ(input.GetStringForPreedit(), example.kana);
+    }
+  }
+}
+
+TEST_F(EnglishVariantsRewriterTest, GuardedSpellingCoversSplitReading) {
+  auto cfg = config::ConfigHandler::GetProductDefaultConfig();
+  AddCollisionFixtures(&cfg);
+  cfg.set_preedit_method(config::Config::ROMAN);
+  cfg.set_enable_english_input_exceptions(true);
+  cfg.set_auto_switch_composition_mode(false);
+  cfg.set_shift_key_mode_switch(config::Config::OFF);
+  cfg.set_custom_roman_table("u\tう\nwp\tうぉー\n");
+  commands::Request client;
+  auto table = std::make_shared<composer::Table>();
+  ASSERT_TRUE(table->InitializeWithRequestAndConfig(client, cfg));
+  composer::Composer input(table, client, cfg);
+  input.SetConfigSnapshot(std::make_shared<const config::Config>(cfg));
+  for (char ch : std::string("uwp")) {
+    commands::KeyEvent event;
+    event.set_key_code(ch);
+    ASSERT_TRUE(input.InsertCharacterKeyEvent(event));
+  }
+  ASSERT_EQ(input.GetStringForPreedit(), "ううぉー");
+  const auto request = ConversionRequestBuilder()
+                           .SetComposer(input)
+                           .SetConfig(cfg)
+                           .SetRequest(client)
+                           .SetRequestType(ConversionRequest::CONVERSION)
+                           .Build();
+  EXPECT_TRUE(request.composer().uses_custom_roman_table());
+  EXPECT_TRUE(request.config().custom_roman_table().empty());
+  ASSERT_EQ(request.key(), "ううぉー");
+  Segments segments;
+  for (const char* key : {"ううぉ", "ー"}) {
+    Segment* part = segments.add_segment();
+    part->set_key(key);
+    auto* seed = part->add_candidate();
+    seed->key = seed->content_key = key;
+    seed->value = seed->content_value = key;
+  }
+  Segment* first = segments.mutable_conversion_segment(0);
+  auto& meta = *first->mutable_meta_candidates();
+  meta.resize(2);
+  meta[0].value = meta[0].content_value = "UWP";
+  meta[1].value = meta[1].content_value = "ううぉ";
+  for (int pass = 0; pass < 2; ++pass) {
+    rewriter_->Rewrite(request, &segments);
+    ASSERT_EQ(segments.conversion_segments_size(), 2);
+    ASSERT_EQ(first->candidates_size(), 2);
+    EXPECT_EQ(first->candidate(0).value, "ううぉ");
+    EXPECT_EQ(first->candidate(1).value, "UWP");
+    EXPECT_EQ(first->candidate(1).effective_converted_segment_count(), 2);
+    ASSERT_EQ(meta.size(), 2);
+    EXPECT_EQ(meta[0].key, request.key());
+    EXPECT_EQ(meta[0].effective_converted_segment_count(), 2);
+    EXPECT_EQ(meta[1].effective_converted_segment_count(), 1);
+  }
+}
+
 TEST_F(EnglishVariantsRewriterTest, CanonicalTechNamesAcrossModes) {
   for (const ConversionRequest::RequestType type : {
            ConversionRequest::CONVERSION, ConversionRequest::SUGGESTION,
            ConversionRequest::PREDICTION}) {
     for (const absl::string_view word : {"google", "github", "gitlab",
-                                         "docker"}) {
+                                         "docker", "visualstudio"}) {
       config::Config config;
       config.set_preedit_method(config::Config::ROMAN);
       config.set_auto_switch_composition_mode(true);
       config.set_shift_key_mode_switch(config::Config::OFF);
       AddAllTestEnglishExceptions(&config);
+      AddTestEnglishException(&config, "visualstudio", "Visual Studio");
       commands::Request client_request;
       auto table = std::make_shared<composer::Table>();
       ASSERT_TRUE(table->InitializeWithRequestAndConfig(client_request,
@@ -681,13 +795,16 @@ TEST_F(EnglishVariantsRewriterTest, CanonicalTechNamesAcrossModes) {
       const std::string canonical =
           word == "google" ? "Google" :
           word == "github" ? "GitHub" :
-          word == "gitlab" ? "GitLab" : "Docker";
+          word == "gitlab" ? "GitLab" :
+          word == "visualstudio" ? "Visual Studio" : "Docker";
       std::vector<std::string> spellings = {canonical, std::string(word)};
       if (word == "github") spellings.push_back("Github");
       if (word == "gitlab") spellings.push_back("Gitlab");
+      if (word == "visualstudio") spellings.push_back("Visualstudio");
       spellings.push_back(word == "google" ? "GOOGLE"
                           : word == "github" ? "GITHUB"
                           : word == "gitlab" ? "GITLAB"
+                                             : word == "visualstudio" ? "VISUALSTUDIO"
                                              : "DOCKER");
       ASSERT_EQ(segment->candidates_size(), spellings.size() + 1);
       int index = 0;
@@ -706,6 +823,77 @@ TEST_F(EnglishVariantsRewriterTest, CanonicalTechNamesAcrossModes) {
       // Rewrites must be idempotent (no duplicated candidates).
       rewriter_->Rewrite(request, &segments);
       EXPECT_EQ(segment->candidates_size(), spellings.size() + 1);
+    }
+  }
+}
+
+// A lowercase preferred spelling and raw input are the same candidate.
+// Exercise both the full-token and Japanese-context single-segment paths.
+TEST_F(EnglishVariantsRewriterTest, LowercaseCanonicalRemainsFirst) {
+  for (bool mixed : {false, true}) {
+    for (const auto type : {ConversionRequest::CONVERSION,
+                            ConversionRequest::SUGGESTION,
+                            ConversionRequest::PREDICTION}) {
+      SCOPED_TRACE(mixed);
+      SCOPED_TRACE(static_cast<int>(type));
+      config::Config config;
+      config.set_preedit_method(config::Config::ROMAN);
+      config.set_auto_switch_composition_mode(false);
+      config.set_shift_key_mode_switch(config::Config::OFF);
+      AddTestEnglishException(&config, "bcrypt", "bcrypt");
+      commands::Request client_request;
+      auto table = std::make_shared<composer::Table>();
+      ASSERT_TRUE(table->InitializeWithRequestAndConfig(client_request, config));
+      composer::Composer composer(table, client_request, config);
+      for (char c : std::string(mixed ? "korehabcryptdesu" : "bcrypt")) {
+        commands::KeyEvent key;
+        key.set_key_code(c);
+        ASSERT_TRUE(composer.InsertCharacterKeyEvent(key));
+      }
+      ASSERT_EQ(composer.GetStringForPreedit(),
+                mixed ? "これはbcryptです" : "bcrypt");
+      const ConversionRequest request = ConversionRequestBuilder()
+          .SetComposer(composer)
+          .SetConfig(config)
+          .SetRequest(client_request)
+          .SetRequestType(type)
+          .Build();
+      Segments segments;
+      auto add = [](Segment* segment, const std::string& value) {
+        auto* candidate = segment->add_candidate();
+        candidate->key = std::string(segment->key());
+        candidate->content_key = candidate->key;
+        candidate->value = value;
+        candidate->content_value = value;
+        candidate->attributes |= converter::Attribute::NO_VARIANTS_EXPANSION;
+      };
+      if (mixed) {
+        Segment* prefix = segments.add_segment();
+        prefix->set_key("これは");
+        add(prefix, "これは");
+      }
+      Segment* english = segments.add_segment();
+      english->set_key("bcrypt");
+      add(english, "Bcrypt");
+      add(english, "bcrypt");
+      add(english, "BCRYPT");
+      if (mixed) {
+        Segment* suffix = segments.add_segment();
+        suffix->set_key("です");
+        add(suffix, "です");
+      }
+      for (int iteration = 0; iteration < 2; ++iteration) {
+        rewriter_->Rewrite(request, &segments);
+        const Segment& result = segments.conversion_segment(mixed ? 1 : 0);
+        ASSERT_EQ(result.candidates_size(), 3);
+        EXPECT_EQ(result.candidate(0).value, "bcrypt");
+        EXPECT_EQ(result.candidate(1).value, "Bcrypt");
+        EXPECT_EQ(result.candidate(2).value, "BCRYPT");
+        if (mixed) {
+          EXPECT_EQ(segments.conversion_segment(0).candidate(0).value, "これは");
+          EXPECT_EQ(segments.conversion_segment(2).candidate(0).value, "です");
+        }
+      }
     }
   }
 }
@@ -818,39 +1006,43 @@ TEST_F(EnglishVariantsRewriterTest,
 
 TEST_F(EnglishVariantsRewriterTest,
        CanonicalInJapaneseContextSupportsConvertedKanaAndSuffix) {
-  config::Config config;
-  config.set_preedit_method(config::Config::ROMAN);
-  config.set_auto_switch_composition_mode(true);
-  config.set_shift_key_mode_switch(config::Config::OFF);
-  AddTestEnglishException(&config, "example", "Example");
-  commands::Request client_request;
-  auto table = std::make_shared<composer::Table>();
-  ASSERT_TRUE(table->InitializeWithRequestAndConfig(client_request, config));
-  composer::Composer composer(table, client_request, config);
-  for (char c : std::string("korehaexampledesu")) {
-    commands::KeyEvent key;
-    key.set_key_code(c);
-    ASSERT_TRUE(composer.InsertCharacterKeyEvent(key));
+  for (const char* preferred : {"Example", "Example Project"}) {
+    SCOPED_TRACE(preferred);
+    config::Config config;
+    config.set_preedit_method(config::Config::ROMAN);
+    config.set_auto_switch_composition_mode(true);
+    config.set_shift_key_mode_switch(config::Config::OFF);
+    AddTestEnglishException(&config, "example", preferred);
+    commands::Request client_request;
+    auto table = std::make_shared<composer::Table>();
+    ASSERT_TRUE(table->InitializeWithRequestAndConfig(client_request, config));
+    composer::Composer composer(table, client_request, config);
+    for (char c : std::string("korehaexampledesu")) {
+      commands::KeyEvent key;
+      key.set_key_code(c);
+      ASSERT_TRUE(composer.InsertCharacterKeyEvent(key));
+    }
+    ASSERT_EQ(composer.GetStringForPreedit(), "これはexampleです");
+    const ConversionRequest request = ConversionRequestBuilder()
+        .SetComposer(composer).SetConfig(config).SetRequest(client_request)
+        .SetRequestType(ConversionRequest::CONVERSION).Build();
+    ASSERT_EQ(request.key(), "これはexampleです");
+    Segments segments;
+    Segment* segment = segments.add_segment();
+    segment->set_key(request.key());
+    auto* candidate = segment->add_candidate();
+    candidate->key = std::string(request.key());
+    candidate->content_key = candidate->key;
+    candidate->value = "此れはexampleです";
+    candidate->content_value = "example";
+    ASSERT_TRUE(rewriter_->Rewrite(request, &segments));
+    ASSERT_EQ(segment->candidates_size(), 2);
+    EXPECT_EQ(segment->candidate(0).value,
+              std::string("此れは") + preferred + "です");
+    EXPECT_EQ(segment->candidate(0).content_value, preferred);
+    EXPECT_EQ(segment->candidate(0).key, request.key());
+    EXPECT_EQ(segment->candidate(1).value, "此れはexampleです");
   }
-  ASSERT_EQ(composer.GetStringForPreedit(), "これはexampleです");
-  const ConversionRequest request = ConversionRequestBuilder()
-      .SetComposer(composer).SetConfig(config).SetRequest(client_request)
-      .SetRequestType(ConversionRequest::CONVERSION).Build();
-  ASSERT_EQ(request.key(), "これはexampleです");
-  Segments segments;
-  Segment* segment = segments.add_segment();
-  segment->set_key(request.key());
-  auto* candidate = segment->add_candidate();
-  candidate->key = std::string(request.key());
-  candidate->content_key = candidate->key;
-  candidate->value = "此れはexampleです";
-  candidate->content_value = "example";
-  ASSERT_TRUE(rewriter_->Rewrite(request, &segments));
-  ASSERT_EQ(segment->candidates_size(), 2);
-  EXPECT_EQ(segment->candidate(0).value, "此れはExampleです");
-  EXPECT_EQ(segment->candidate(0).content_value, "Example");
-  EXPECT_EQ(segment->candidate(0).key, request.key());
-  EXPECT_EQ(segment->candidate(1).value, "此れはexampleです");
 }
 
 TEST_F(EnglishVariantsRewriterTest,
@@ -1207,67 +1399,70 @@ TEST_F(EnglishVariantsRewriterTest, UserDefinedExceptionsRespectSettings) {
 // This case is deliberately *not* a single Japanese segment: a complete
 // English keyboard token may look like "ちゃtgpt" in a Roman IME.
 TEST_F(EnglishVariantsRewriterTest, ChatGptCandidateOnlyWorksWithSplitReading) {
-  config::Config config;
-  config.set_preedit_method(config::Config::ROMAN);
-  config.set_shift_key_mode_switch(config::Config::OFF);
-  AddTestEnglishException(&config, "chatgpt", "ChatGPT",
-                          config::Config::EnglishInputException::CANDIDATE_ONLY);
-  commands::Request client_request;
-  auto table = std::make_shared<composer::Table>();
-  ASSERT_TRUE(table->InitializeWithRequestAndConfig(client_request, config));
-  composer::Composer composer(table, client_request, config);
-  for (char ch : std::string("chatgpt")) {
-    commands::KeyEvent key;
-    key.set_key_code(ch);
-    ASSERT_TRUE(composer.InsertCharacterKeyEvent(key));
-  }
-  ASSERT_EQ(composer.GetRawString(), "chatgpt");
-  ASSERT_NE(composer.GetStringForPreedit(), "ChatGPT");
-  const ConversionRequest explicit_request = ConversionRequestBuilder()
-      .SetComposer(composer).SetConfig(config).SetRequest(client_request)
-      .SetRequestType(ConversionRequest::CONVERSION).Build();
-  const std::string full = std::string(explicit_request.key());
-  ASSERT_TRUE(full.starts_with("ちゃ")) << full;
-  ASSERT_GT(full.size(), std::string("ちゃ").size());
-  Segments parts;
-  Segment* japanese = parts.add_segment();
-  japanese->set_key("ちゃ");
-  auto* original = japanese->add_candidate();
-  original->key = japanese->key();
-  original->content_key = original->key;
-  original->value = "茶";
-  original->content_value = original->value;
-  Segment* suffix = parts.add_segment();
-  suffix->set_key(full.substr(std::string("ちゃ").size()));
-  original = suffix->add_candidate();
-  original->key = suffix->key();
-  original->content_key = original->key;
-  original->value = suffix->key();
-  original->content_value = original->value;
-  ASSERT_TRUE(rewriter_->Rewrite(explicit_request, &parts));
-  EXPECT_EQ(parts.conversion_segment(0).candidate(0).value, "ChatGPT");
-  EXPECT_EQ(parts.conversion_segment(0).candidate(0).key, full);
-  EXPECT_EQ(parts.conversion_segment(0).candidate(0)
-                .effective_converted_segment_count(), 2);
-  rewriter_->Rewrite(explicit_request, &parts);
-  int full_span_count = 0;
-  for (const auto& candidate : parts.conversion_segment(0).candidates()) {
-    if (candidate->value == "ChatGPT" &&
-        candidate->effective_converted_segment_count() == 2) {
-      ++full_span_count;
+  for (const char* preferred : {"ChatGPT", "ChatGPT Plus"}) {
+    SCOPED_TRACE(preferred);
+    config::Config config;
+    config.set_preedit_method(config::Config::ROMAN);
+    config.set_shift_key_mode_switch(config::Config::OFF);
+    AddTestEnglishException(&config, "chatgpt", preferred,
+                            config::Config::EnglishInputException::CANDIDATE_ONLY);
+    commands::Request client_request;
+    auto table = std::make_shared<composer::Table>();
+    ASSERT_TRUE(table->InitializeWithRequestAndConfig(client_request, config));
+    composer::Composer composer(table, client_request, config);
+    for (char ch : std::string("chatgpt")) {
+      commands::KeyEvent key;
+      key.set_key_code(ch);
+      ASSERT_TRUE(composer.InsertCharacterKeyEvent(key));
     }
-  }
-  EXPECT_EQ(full_span_count, 1);
+    ASSERT_EQ(composer.GetRawString(), "chatgpt");
+    ASSERT_NE(composer.GetStringForPreedit(), preferred);
+    const ConversionRequest explicit_request = ConversionRequestBuilder()
+        .SetComposer(composer).SetConfig(config).SetRequest(client_request)
+        .SetRequestType(ConversionRequest::CONVERSION).Build();
+    const std::string full = std::string(explicit_request.key());
+    ASSERT_TRUE(full.starts_with("ちゃ")) << full;
+    ASSERT_GT(full.size(), std::string("ちゃ").size());
+    Segments parts;
+    Segment* japanese = parts.add_segment();
+    japanese->set_key("ちゃ");
+    auto* original = japanese->add_candidate();
+    original->key = japanese->key();
+    original->content_key = original->key;
+    original->value = "茶";
+    original->content_value = original->value;
+    Segment* suffix = parts.add_segment();
+    suffix->set_key(full.substr(std::string("ちゃ").size()));
+    original = suffix->add_candidate();
+    original->key = suffix->key();
+    original->content_key = original->key;
+    original->value = suffix->key();
+    original->content_value = original->value;
+    ASSERT_TRUE(rewriter_->Rewrite(explicit_request, &parts));
+    EXPECT_EQ(parts.conversion_segment(0).candidate(0).value, preferred);
+    EXPECT_EQ(parts.conversion_segment(0).candidate(0).key, full);
+    EXPECT_EQ(parts.conversion_segment(0).candidate(0)
+                  .effective_converted_segment_count(), 2);
+    rewriter_->Rewrite(explicit_request, &parts);
+    int full_span_count = 0;
+    for (const auto& candidate : parts.conversion_segment(0).candidates()) {
+      if (candidate->value == preferred &&
+          candidate->effective_converted_segment_count() == 2) {
+        ++full_span_count;
+      }
+    }
+    EXPECT_EQ(full_span_count, 1);
 
-  const ConversionRequest suggest_request = ConversionRequestBuilder()
-      .SetComposer(composer).SetConfig(config).SetRequest(client_request)
-      .SetRequestType(ConversionRequest::SUGGESTION)
-      .SetKey(full).Build();
-  Segments suggested;
-  Segment* segment = suggested.add_segment();
-  segment->set_key(full);
-  ASSERT_TRUE(rewriter_->Rewrite(suggest_request, &suggested));
-  EXPECT_EQ(segment->candidate(0).value, "ChatGPT");
+    const ConversionRequest suggest_request = ConversionRequestBuilder()
+        .SetComposer(composer).SetConfig(config).SetRequest(client_request)
+        .SetRequestType(ConversionRequest::SUGGESTION)
+        .SetKey(full).Build();
+    Segments suggested;
+    Segment* segment = suggested.add_segment();
+    segment->set_key(full);
+    ASSERT_TRUE(rewriter_->Rewrite(suggest_request, &suggested));
+    EXPECT_EQ(segment->candidate(0).value, preferred);
+  }
 }
 
 TEST_F(EnglishVariantsRewriterTest, CandidateOnlyUsesRawKeysNotKanaOutput) {
@@ -1311,6 +1506,63 @@ TEST_F(EnglishVariantsRewriterTest, NoBuiltInsWhenExceptionDictionaryEmpty) {
   EXPECT_EQ(config.english_input_exceptions_size(), 0);
   // Even with the exception engine on, no implicit canonical list exists.
   EXPECT_EQ(composer::EnglishInputExceptions::Find(config, "github"), nullptr);
+}
+
+
+TEST_F(EnglishVariantsRewriterTest, ContextRulesRespectRequestDictionary) {
+  using Config = config::Config;
+  using Entry = Config::EnglishInputException;
+  Config composing;
+  composing.set_preedit_method(Config::ROMAN);
+  composing.set_auto_switch_composition_mode(false);
+  composing.set_shift_key_mode_switch(Config::OFF);
+  AddTestEnglishException(&composing, "example", "Example Project");
+  commands::Request client_request;
+  auto table = std::make_shared<composer::Table>();
+  ASSERT_TRUE(table->InitializeWithRequestAndConfig(client_request, composing));
+  composer::Composer composer(table, client_request, composing);
+  for (char ch : std::string("korehaexampledesu")) {
+    commands::KeyEvent key;
+    key.set_key_code(ch);
+    ASSERT_TRUE(composer.InsertCharacterKeyEvent(key));
+  }
+  ASSERT_EQ(composer.GetStringForPreedit(), "これはexampleです");
+  // The conversion request is authoritative, even when its config differs
+  // from the config that originally produced the visible composition.
+  for (int scenario = 0; scenario < 6; ++scenario) {
+    SCOPED_TRACE(scenario);
+    Config cfg = composing;
+    if (scenario == 1 || scenario == 2) {
+      AddTestEnglishException(&cfg, "example", "Other");
+      cfg.mutable_english_input_exceptions(1)->set_enabled(scenario == 2);
+      if (scenario == 2) {
+        cfg.mutable_english_input_exceptions(1)->set_preferred(" invalid");
+      }
+    }
+    if (scenario == 3) {
+      cfg.mutable_english_input_exceptions(0)->set_behavior(Entry::CANDIDATE_ONLY);
+    }
+    if (scenario == 4) cfg.set_enable_english_input_exceptions(false);
+    if (scenario == 5) cfg.mutable_english_input_exceptions(0)->set_enabled(false);
+    const ConversionRequest request = ConversionRequestBuilder()
+        .SetComposer(composer).SetConfigView(cfg).SetRequest(client_request)
+        .SetRequestType(ConversionRequest::CONVERSION).Build();
+    EXPECT_EQ((rewriter_->capability(request) & RewriterInterface::SUGGESTION) != 0,
+              scenario == 0);
+    Segments segments;
+    Segment* segment = segments.add_segment();
+    segment->set_key(request.key());
+    auto* candidate = segment->add_candidate();
+    candidate->key = std::string(request.key());
+    candidate->content_key = candidate->key;
+    candidate->value = candidate->key;
+    candidate->content_value = candidate->value;
+    rewriter_->Rewrite(request, &segments);
+    int rank = -1;
+    EXPECT_EQ(GetRankFromValue(*segment, "これはExample Projectです", &rank),
+              scenario == 0);
+    if (scenario == 0) EXPECT_EQ(rank, 0);
+  }
 }
 
 }  // namespace mozc

@@ -199,6 +199,53 @@ transliteration::TransliterationType GetTransliterationTypeFromCompositionMode(
   }
 }
 
+// One decision shared by mode prediction and actual ASCII input.  The
+// caller of ApplyTemporaryInputMode still performs the existing state changes
+// (including rescue bookkeeping and new-chunk creation).
+enum class AsciiInputModeAction {
+  kShiftedKeep,
+  kShiftedToAscii,
+  kShiftedToKatakana,
+  kUnshiftedKeep,
+  kUnshiftedRevertAscii,
+  kUnshiftedRevertKatakana,
+  kNonAlphabet,
+};
+
+AsciiInputModeAction GetAsciiInputModeAction(
+    char key, bool caps_locked, config::Config::ShiftKeyModeSwitch switch_mode,
+    transliteration::TransliterationType input_mode,
+    size_t shifted_sequence_count) {
+  const bool alpha_with_shift = (!caps_locked && ('A' <= key && key <= 'Z')) ||
+                                (caps_locked && ('a' <= key && key <= 'z'));
+  const bool alpha_without_shift =
+      (caps_locked && ('A' <= key && key <= 'Z')) ||
+      (!caps_locked && ('a' <= key && key <= 'z'));
+  if (alpha_with_shift) {
+    if (switch_mode == config::Config::ASCII_INPUT_MODE &&
+        input_mode != transliteration::HALF_ASCII &&
+        input_mode != transliteration::FULL_ASCII) {
+      return AsciiInputModeAction::kShiftedToAscii;
+    }
+    if (switch_mode == config::Config::KATAKANA_INPUT_MODE &&
+        input_mode == transliteration::HIRAGANA) {
+      return AsciiInputModeAction::kShiftedToKatakana;
+    }
+    return AsciiInputModeAction::kShiftedKeep;
+  }
+  if (alpha_without_shift) {
+    if (shifted_sequence_count > 1 &&
+        switch_mode == config::Config::ASCII_INPUT_MODE) {
+      return AsciiInputModeAction::kUnshiftedRevertAscii;
+    }
+    if (switch_mode == config::Config::KATAKANA_INPUT_MODE) {
+      return AsciiInputModeAction::kUnshiftedRevertKatakana;
+    }
+    return AsciiInputModeAction::kUnshiftedKeep;
+  }
+  return AsciiInputModeAction::kNonAlphabet;
+}
+
 // A map used in `GetQueriesForPrediction()`. The key is a modified Hiragana
 // and the values are its related Hiragana characters that can be cycled by
 // hitting the modifier key. For instance, there's a modification cycle
@@ -463,12 +510,13 @@ ComposerData::ComposerData(
     std::vector<commands::SessionCommand::CompositionEvent>
         compositions_for_handwriting,
     bool suppress_language_aware_raw_input,
-    bool has_shifted_ascii_rescue_context)
+    bool has_shifted_ascii_rescue_context, bool uses_custom_roman_table)
     : composition_(std::move(composition)),
       position_(position),
       input_mode_(input_mode),
       suppress_language_aware_raw_input_(suppress_language_aware_raw_input),
       has_shifted_ascii_rescue_context_(has_shifted_ascii_rescue_context),
+      uses_custom_roman_table_(uses_custom_roman_table),
       input_field_type_(input_field_type),
       source_text_(std::move(source_text)),
       compositions_for_handwriting_(std::move(compositions_for_handwriting)) {}
@@ -542,7 +590,9 @@ void ComposerData::GetSubTransliterations(
 
 Composer::Composer()
     : Composer(Table::GetSharedDefaultTable(), GetSharedDefaultRequest(),
-               config::ConfigHandler::GetSharedDefaultConfig()) {}
+               config::ConfigHandler::GetSharedDefaultConfig()) {
+  SetConfigSnapshot(config_);
+}
 
 Composer::Composer(std::shared_ptr<const commands::Request> request,
                    std::shared_ptr<const config::Config> config)
@@ -557,7 +607,9 @@ Composer::Composer(std::shared_ptr<const Table> table,
                    commands::Request request, config::Config config)
     : Composer(std::move(table),
                std::make_shared<const commands::Request>(std::move(request)),
-               std::make_shared<const config::Config>(std::move(config))) {}
+               std::make_shared<const config::Config>(std::move(config))) {
+  SetConfigSnapshot(config_);
+}
 
 Composer::Composer(std::shared_ptr<const Table> table,
                    std::shared_ptr<const commands::Request> request,
@@ -594,7 +646,8 @@ ComposerData Composer::CreateComposerData() const {
   return ComposerData(composition_, position_, input_mode_, input_field_type_,
                       source_text_, compositions_for_handwriting_,
                       suppress_language_aware_raw_input_,
-                      shifted_ascii_rescue_prefix_length_ != 0);
+                      shifted_ascii_rescue_prefix_length_ != 0,
+                      !config_->custom_roman_table().empty());
 }
 
 void Composer::Reset() {
@@ -628,7 +681,19 @@ void Composer::SetRequest(std::shared_ptr<const commands::Request> request) {
 
 void Composer::SetConfig(std::shared_ptr<const config::Config> config) {
   DCHECK(config);
+  english_exception_index_.reset();
   config_ = std::move(config);
+  is_in_shifted_ascii_revert_context_ = false;
+}
+
+void Composer::SetConfigSnapshot(
+    std::shared_ptr<const config::Config> config) {
+  DCHECK(config);
+  if (config != config_ || !english_exception_index_) {
+    auto index = std::make_shared<const EnglishInputExceptions::Index>(config);
+    config_ = std::move(config);
+    english_exception_index_ = std::move(index);
+  }
   is_in_shifted_ascii_revert_context_ = false;
 }
 
@@ -725,37 +790,23 @@ void Composer::ApplyTemporaryInputMode(const absl::string_view input,
     return;
   }
 
-  // Input is an ASCII code.
-  // we use first character to determine temporary input mode.
-  const char key = input[0];
-  const bool alpha_with_shift = (!caps_locked && ('A' <= key && key <= 'Z')) ||
-                                (caps_locked && ('a' <= key && key <= 'z'));
-  const bool alpha_without_shift =
-      (caps_locked && ('A' <= key && key <= 'Z')) ||
-      (!caps_locked && ('a' <= key && key <= 'z'));
-
-  if (alpha_with_shift) {
-    is_in_shifted_ascii_revert_context_ = false;
-    if (switch_mode == config::Config::ASCII_INPUT_MODE) {
-      if (input_mode_ == transliteration::HALF_ASCII ||
-          input_mode_ == transliteration::FULL_ASCII) {
-        // Do nothing.
-      } else {
+  // Input is an ASCII code. Use the same decision as the read-only query.
+  const AsciiInputModeAction action = GetAsciiInputModeAction(
+      input.front(), caps_locked, switch_mode, input_mode_,
+      shifted_sequence_count_);
+  switch (action) {
+    case AsciiInputModeAction::kShiftedKeep:
+    case AsciiInputModeAction::kShiftedToAscii:
+    case AsciiInputModeAction::kShiftedToKatakana:
+      is_in_shifted_ascii_revert_context_ = false;
+      if (action == AsciiInputModeAction::kShiftedToAscii) {
         SetTemporaryInputMode(transliteration::HALF_ASCII);
-      }
-    } else if (switch_mode == config::Config::KATAKANA_INPUT_MODE) {
-      if (input_mode_ == transliteration::HIRAGANA) {
+      } else if (action == AsciiInputModeAction::kShiftedToKatakana) {
         SetTemporaryInputMode(transliteration::FULL_KATAKANA);
-      } else {
-        // Do nothing.
       }
-    }
-    ++shifted_sequence_count_;
-  } else if (alpha_without_shift) {
-    // When shifted input continues, the next lower input is the end
-    // of temporary half-width Ascii input.
-    if (shifted_sequence_count_ > 1 &&
-        switch_mode == config::Config::ASCII_INPUT_MODE) {
+      ++shifted_sequence_count_;
+      break;
+    case AsciiInputModeAction::kUnshiftedRevertAscii:
       // Record the origin only on the real temporary ASCII -> Japanese
       // transition, not merely from uppercase letters in a raw string.
       if (shifted_ascii_rescue_prefix_length_ == 0 &&
@@ -770,17 +821,20 @@ void Composer::ApplyTemporaryInputMode(const absl::string_view input,
       }
       SetInputMode(comeback_input_mode_);
       is_in_shifted_ascii_revert_context_ = true;
-    }
-    if (switch_mode == config::Config::KATAKANA_INPUT_MODE) {
+      shifted_sequence_count_ = 0;
+      break;
+    case AsciiInputModeAction::kUnshiftedRevertKatakana:
       SetInputMode(comeback_input_mode_);
-    }
-    shifted_sequence_count_ = 0;
-  } else {
-    // If the key is not an alphabet, reset shifted_sequence_count_
-    // because "Continuous shifted input" feature should be reset
-    // when the input meets non-alphabet character.
-    shifted_sequence_count_ = 0;
-    is_in_shifted_ascii_revert_context_ = false;
+      shifted_sequence_count_ = 0;
+      break;
+    case AsciiInputModeAction::kUnshiftedKeep:
+      shifted_sequence_count_ = 0;
+      break;
+    case AsciiInputModeAction::kNonAlphabet:
+      // Non-alphabet input ends a continuous shifted sequence.
+      shifted_sequence_count_ = 0;
+      is_in_shifted_ascii_revert_context_ = false;
+      break;
   }
 }
 
@@ -900,7 +954,42 @@ bool Composer::InsertCharacterKeyAndPreedit(const absl::string_view key,
   return ProcessCompositionInput(std::move(input));
 }
 
-bool Composer::InsertCharacterKeyEvent(const commands::KeyEvent& key) {
+transliteration::TransliterationType Composer::GetInputModeForAsciiKeyEvent(
+    const commands::KeyEvent& key) const {
+  DCHECK(key.has_key_code());
+  DCHECK_LT(key.key_code(), 128);
+  auto input_mode = input_mode_;
+  auto comeback_mode = comeback_input_mode_;
+  size_t shifted_sequence_count = shifted_sequence_count_;
+  // Match InsertCharacterKeyEvent: an explicit mode change also resets the
+  // comeback mode and the shifted sequence, but the same mode does not.
+  if (key.has_mode()) {
+    const auto new_mode = GetTransliterationTypeFromCompositionMode(key.mode());
+    if (new_mode != input_mode) {
+      input_mode = new_mode;
+      comeback_mode = new_mode;
+      shifted_sequence_count = 0;
+    }
+  }
+  const auto action = GetAsciiInputModeAction(
+      static_cast<char>(key.key_code()),
+      KeyEventUtil::HasCaps(KeyEventUtil::GetModifiers(key)),
+      config_->shift_key_mode_switch(), input_mode, shifted_sequence_count);
+  switch (action) {
+    case AsciiInputModeAction::kShiftedToAscii:
+      return transliteration::HALF_ASCII;
+    case AsciiInputModeAction::kShiftedToKatakana:
+      return transliteration::FULL_KATAKANA;
+    case AsciiInputModeAction::kUnshiftedRevertAscii:
+    case AsciiInputModeAction::kUnshiftedRevertKatakana:
+      return comeback_mode;
+    default:
+      return input_mode;
+  }
+}
+
+bool Composer::InsertCharacterKeyEvent(const commands::KeyEvent& key,
+                                       char mode_switch_character) {
   if (!EnableInsert()) {
     return false;
   }
@@ -933,7 +1022,7 @@ bool Composer::InsertCharacterKeyEvent(const commands::KeyEvent& key) {
   // If only SHIFT is pressed, this is used to revert back to the
   // previous input mode.
   if (!key.has_key_code()) {
-    for (size_t i = 0; key.modifier_keys_size(); ++i) {
+    for (size_t i = 0; i < key.modifier_keys_size(); ++i) {
       if (key.modifier_keys(i) == commands::KeyEvent::SHIFT) {
         // TODO(komatsu): Enable to customize the behavior.
         SetInputMode(comeback_input_mode_);
@@ -963,7 +1052,14 @@ bool Composer::InsertCharacterKeyEvent(const commands::KeyEvent& key) {
     // existence of key_string never determines if the input mode is
     // Kana or Romaji.
     const uint32_t modifiers = KeyEventUtil::GetModifiers(key);
-    ApplyTemporaryInputMode(input.raw(), KeyEventUtil::HasCaps(modifiers));
+    // Layout remapping changes the inserted text, not the original key's
+    // Shift/Caps intent. In particular, a letter can map to punctuation (or
+    // vice versa). Ordinary callers keep the existing raw-input behavior.
+    const absl::string_view mode_input =
+        mode_switch_character == '\0'
+            ? input.raw()
+            : absl::string_view(&mode_switch_character, 1);
+    ApplyTemporaryInputMode(mode_input, KeyEventUtil::HasCaps(modifiers));
     ProcessCompositionInput(std::move(input));
   }
 
@@ -1109,6 +1205,137 @@ size_t Composer::GetPendingRomanDisplayLength() const {
   return composition_.GetTrailingPendingDisplayLength();
 }
 
+void Composer::MoveCursorByVisibleStep(bool right) {
+  if (right ? position_ == GetLength() : position_ == 0) {
+    UpdateInputMode();
+    return;
+  }
+  size_t target = right ? position_ + 1 : position_ - 1;
+  ProjectEnglishSurface(GetStringForPreedit(), nullptr, false, &target);
+  MoveCursorTo(target);
+}
+
+std::string Composer::PreferredEnglishSurface(std::string text, size_t* cursor,
+                                              bool inverse) const {
+  return ProjectEnglishSurface(std::move(text), cursor, inverse, nullptr);
+}
+
+std::string Composer::ProjectEnglishSurface(std::string text, size_t* cursor,
+                                            bool inverse,
+                                            size_t* arrow_target) const {
+  using Rules = EnglishInputExceptions;
+  // UpdateInputMode follows surrounding ASCII on Backspace and cursor
+  // movement. Explicit ASCII input has an ASCII comeback mode instead.
+  const bool editing_roman =
+      input_mode_ == transliteration::HALF_ASCII &&
+      comeback_input_mode_ == transliteration::HIRAGANA;
+  if (config_->preedit_method() != config::Config::ROMAN ||
+      !config_->enable_english_input_exceptions() ||
+      request_->special_romanji_table() != commands::Request::DEFAULT_TABLE ||
+      GetInputFieldType() == commands::Context::PASSWORD ||
+      suppress_language_aware_raw_input_ ||
+      (input_mode_ != transliteration::HIRAGANA && !editing_roman) ||
+      text.find_first_of("abcdefghijklmnopqrstuvwxyz") == std::string::npos) {
+    return text;
+  }
+
+  // Never infer a spelling from raw keystrokes that are currently kana.
+  // Only replace complete ASCII letter runs with identical raw input.
+  const auto letter = [](unsigned char ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+  };
+  std::string result;
+  size_t copied = 0;
+  size_t logical = 0;
+  size_t visible = 0;
+  const size_t target = cursor ? *cursor : 0;
+  for (size_t i = 0; i < text.size();) {
+    if (!letter(text[i])) {
+      if ((static_cast<unsigned char>(text[i]) & 0xc0) != 0x80) {
+        ++logical;
+        ++visible;
+      }
+      ++i;
+      continue;
+    }
+    const size_t start = i;
+    while (i < text.size() && letter(text[i])) ++i;
+    const size_t n = i - start;
+    const absl::string_view word(text.data() + start, n);
+    const auto* entry = english_exception_index_
+                            ? english_exception_index_->Find(word)
+                            : Rules::Find(*config_, word);
+    if (!entry || entry->behavior() != Rules::Entry::AUTO_ASCII ||
+        entry->preferred() == word || GetRawSubString(logical, n) != word) {
+      logical += n;
+      visible += n;
+      continue;
+    }
+    // An exact candidate-only rule wins over automatic fragments, e.g.
+    // "chrome" followed by kana inside the raw input "chromeos".
+    // Defer this lookup until the first actual substitution.
+    if (copied == 0 && n != text.size()) {
+      const std::string raw = GetRawString();
+      const auto* exact = english_exception_index_
+                              ? english_exception_index_->Find(raw)
+                              : Rules::Find(*config_, raw);
+      if (exact && exact->behavior() == Rules::Entry::CANDIDATE_ONLY) {
+        return text;
+      }
+    }
+    const std::string& surface = entry->preferred();
+    result.append(text, copied, start - copied);
+    result.append(surface);
+    copied = i;
+    const size_t m = surface.size();
+    // A shorter spelling has fewer cursor boundaries than the raw word.
+    // For an arrow key, step in visible coordinates and map back once.
+    // Leave insertion, deletion and ordinary cursor movement untouched.
+    if (arrow_target && m < n) {
+      const bool right = *arrow_target > position_;
+      const size_t end = logical + n;
+      if ((right && position_ >= logical && position_ < end) ||
+          (!right && position_ > logical && position_ <= end)) {
+        const size_t pos = ((position_ - logical) * m + n / 2) / n;
+        const size_t next = right ? (pos < m ? pos + 1 : m)
+                                  : (pos > 0 ? pos - 1 : 0);
+        *arrow_target = logical + (next * n + m / 2) / m;
+        return text;
+      }
+    }
+    const size_t from = inverse ? visible : logical;
+    const size_t to = inverse ? logical : visible;
+    const size_t width = inverse ? m : n;
+    if (cursor && target >= from) {
+      if (target >= from + width) {
+        *cursor = to + (inverse ? n : m) + (target - from - width);
+      } else {
+        // Map inserted spaces/punctuation onto the preceding input boundary.
+        std::string letters;
+        for (unsigned char c : surface) {
+          if (letter(c)) letters.push_back(c >= 'A' && c <= 'Z' ? c + 32 : c);
+        }
+        const size_t offset = target - from;
+        if (letters != word) {
+          *cursor = to + (offset * (inverse ? n : m) + width / 2) / width;
+        } else {
+          size_t k = 0;
+          size_t count = 0;
+          while (k < m && (inverse ? k : count) < offset) {
+            if (letter(surface[k++])) ++count;
+          }
+          *cursor = to + (inverse ? count : k);
+        }
+      }
+    }
+    logical += n;
+    visible += m;
+  }
+  if (!copied) return text;
+  result.append(text, copied, std::string::npos);
+  return result;
+}
+
 std::string Composer::GetStringForSubmission() const {
   // TODO(komatsu): We should make sure if we can integrate this
   // function to GetStringForPreedit after a while.
@@ -1188,19 +1415,20 @@ void Composer::AutoSwitchMode() {
 
   const std::string key = composition_.GetStringWithTransliterator(
       GetTransliterator(transliteration::HALF_ASCII));
-  // An explicit candidate-only rule is authoritative even if the same key
-  // has a legacy Mozc auto-switch rule (for example, "google"). Unregistered
-  // words retain their original Mozc behavior.
-  if (config_->enable_english_input_exceptions() &&
+  using Rules = EnglishInputExceptions;
+  const bool eligible =
+      config_->enable_english_input_exceptions() &&
       request_->special_romanji_table() == commands::Request::DEFAULT_TABLE &&
       GetInputFieldType() != commands::Context::PASSWORD &&
       !suppress_language_aware_raw_input_ &&
       input_mode_ == transliteration::HIRAGANA &&
-      position_ == composition_.GetLength()) {
-    const auto* explicit_rule = EnglishInputExceptions::Find(*config_, key);
-    if (explicit_rule != nullptr &&
-        explicit_rule->behavior() ==
-            EnglishInputExceptions::Entry::CANDIDATE_ONLY) {
+      position_ == composition_.GetLength();
+  const Rules::Entry* exact = nullptr;
+  if (eligible) {
+    exact = english_exception_index_ ? english_exception_index_->Find(key)
+                                     : Rules::Find(*config_, key);
+    // An explicit candidate-only rule overrides legacy auto-switch.
+    if (exact != nullptr && exact->behavior() == Rules::Entry::CANDIDATE_ONLY) {
       return;
     }
   }
@@ -1211,32 +1439,35 @@ void Composer::AutoSwitchMode() {
                                        ModeSwitchingHandler::NO_CHANGE};
 
   if (mode_switching.display_mode == ModeSwitchingHandler::NO_CHANGE &&
-      config_->enable_english_input_exceptions() &&
-      request_->special_romanji_table() == commands::Request::DEFAULT_TABLE &&
-      GetInputFieldType() != commands::Context::PASSWORD &&
-      !suppress_language_aware_raw_input_ &&
-      input_mode_ == transliteration::HIRAGANA &&
-      position_ == composition_.GetLength()) {
-    using Rules = EnglishInputExceptions;
-    const auto* exact = Rules::Find(*config_, key);
+      eligible) {
+    // Keep kana when a short system preset overlaps a custom reading.
+    const auto protect = [&](const Rules::Entry& entry, size_t start,
+                             absl::string_view preedit) {
+      if (config_->custom_roman_table().empty() ||
+          entry.system_preset_id().empty() || entry.input().size() > 3) {
+        return false;
+      }
+      const auto script = [&](size_t offset) {
+        return Util::GetScriptType(Util::Utf8SubString(preedit, offset, 1));
+      };
+      if (composition_.GetLength() == start + 3 &&
+          script(start + 1) == Util::ALPHABET &&
+          script(start + 2) == Util::ALPHABET) {
+        return false;
+      }
+      const auto type = script(start);
+      return type == Util::HIRAGANA || type == Util::KATAKANA;
+    };
     if (exact != nullptr && exact->behavior() == Rules::Entry::AUTO_ASCII) {
+      if (!config_->custom_roman_table().empty() && exact->input().size() <= 3 &&
+          protect(*exact, 0, GetStringForPreedit())) return;
       mode_switching = {ModeSwitchingHandler::PREFERRED_ALPHANUMERIC,
                         ModeSwitchingHandler::REVERT_TO_PREVIOUS_MODE};
     } else {
-      // A Japanese prefix must not be changed into raw ASCII. Apply the mode
-      // only to the matched English suffix; do not infer arbitrary substrings.
+      // Share the original raw-span and kana-boundary checks between paths.
       const size_t original_length = composition_.GetLength();
-      const std::string before = GetStringForPreedit();
-      const Rules::Index index(*config_);
-      for (const auto& entry : config_->english_input_exceptions()) {
-        if (!entry.enabled() || !Rules::IsValidEntry(entry) ||
-            entry.behavior() != Rules::Entry::AUTO_ASCII ||
-            key.size() <= entry.input().size() ||
-            key.compare(key.size() - entry.input().size(),
-                        entry.input().size(), entry.input()) != 0 ||
-            index.Find(entry.input()) != &entry) {
-          continue;
-        }
+      const auto apply_suffix = [&](const Rules::Entry& entry,
+                                    const std::string& before) {
         for (size_t start = 1; start < original_length; ++start) {
           if (GetRawSubString(start, original_length - start) != entry.input()) {
             continue;
@@ -1247,12 +1478,39 @@ void Composer::AutoSwitchMode() {
               Util::GetScriptType(preceding) != Util::KATAKANA) {
             continue;
           }
-          // GetChunkAt(start) can resolve to the *previous* Japanese chunk.
+          if (protect(entry, start, before)) continue;
+          // GetChunkAt(start) can resolve to the previous Japanese chunk.
           composition_.SetTransliterator(
               start + 1, original_length,
               GetTransliterator(transliteration::HALF_ASCII));
           position_ = composition_.GetLength();
-          return;
+          return true;
+        }
+        return false;
+      };
+      if (english_exception_index_) {
+        const auto matches = english_exception_index_->FindAutoAsciiSuffixes(key);
+        if (!matches.empty()) {
+          const std::string before = GetStringForPreedit();
+          for (const auto* entry : matches) {
+            if (apply_suffix(*entry, before)) return;
+          }
+        }
+      } else {
+        // Compatibility path for callers holding a potentially mutable Config.
+        // Keep the original row-order scan as a reference implementation.
+        const std::string before = GetStringForPreedit();
+        const Rules::Index index(*config_);
+        for (const auto& entry : config_->english_input_exceptions()) {
+          if (!entry.enabled() || !Rules::IsValidEntry(entry) ||
+              entry.behavior() != Rules::Entry::AUTO_ASCII ||
+              key.size() <= entry.input().size() ||
+              key.compare(key.size() - entry.input().size(),
+                          entry.input().size(), entry.input()) != 0 ||
+              index.Find(entry.input()) != &entry) {
+            continue;
+          }
+          if (apply_suffix(entry, before)) return;
         }
       }
     }

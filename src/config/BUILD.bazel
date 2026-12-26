@@ -37,6 +37,12 @@ load(
 package(default_visibility = ["//visibility:private"])
 
 mozc_cc_library(
+    name = "simple_logical_layout_presets",
+    hdrs = ["simple_logical_layout_presets.h"],
+    visibility = ["//:__subpackages__"],
+)
+
+mozc_cc_library(
     name = "roman_table_presets",
     srcs = ["roman_table_presets.cc"],
     hdrs = ["roman_table_presets.h"],
@@ -60,6 +66,22 @@ mozc_cc_test(
 )
 
 mozc_cc_library(
+    name = "local_lexicon_id",
+    hdrs = ["local_lexicon_id.h"],
+    visibility = ["//:__subpackages__"],
+)
+
+mozc_cc_library(
+    name = "local_lexicon_config",
+    hdrs = ["local_lexicon_config.h"],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":local_lexicon_id",
+        "//protocol:config_cc_proto",
+    ],
+)
+
+mozc_cc_library(
     name = "external_dictionary_config",
     srcs = ["external_dictionary_config.cc"],
     hdrs = ["external_dictionary_config.h"],
@@ -76,6 +98,7 @@ mozc_cc_library(
         "//:__subpackages__",
     ],
     deps = [
+        ":local_lexicon_config",
         ":roman_table_presets",
         "//base:clock",
         "//base:config_file_stream",
@@ -94,6 +117,7 @@ mozc_cc_library(
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
+        "@com_google_protobuf//:protobuf",
     ] + mozc_select(windows = [
         "//base/win32:wide_char",
         "//base/win32:win_sandbox",
@@ -108,6 +132,7 @@ mozc_cc_test(
     deps = [
         ":config_handler",
         ":external_dictionary_config",
+        ":local_lexicon_config",
         "//base:clock",
         "//base:clock_mock",
         "//base:file_util",

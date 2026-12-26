@@ -154,7 +154,7 @@ class InstallerCrtSelectionTest(unittest.TestCase):
                 root = Path(directory)
                 expected = crt(root / arch / 'Microsoft.VC145.CRT', machine)
                 fields = ('version_file credit_file qt_core_dll icon_path mozc_tip32 mozc_tip64 mozc_tip64arm mozc_tip64x mozc_broker mozc_server mozc_cache_service mozc_renderer mozc_tool custom_action zenz_scorer zenz_llama_server zenz_model wix_path wxs_path output').split()
-                args = SimpleNamespace(**{name: str(root / name) for name in fields}, arch=arch, vs_install_dir='', branding='Mozc', debug_build=False, enable_win_universal_installer=False)
+                args = SimpleNamespace(**{name: str(root / name) for name in fields}, arch=arch, vs_install_dir='', branding='Mozc', debug_build=False, enable_win_universal_installer=False, mitsume_worker=None, mitsume_medium=False)
                 with mock.patch.object(installer.vs_util, 'get_vs_env_vars', return_value={'VCTOOLSREDISTDIR': str(root), 'VCTOOLSVERSION': '14.44.35207'}), mock.patch.object(installer, 'verify_redist_crt_signatures'), mock.patch.object(installer.mozc_version, 'MozcVersion'), mock.patch.object(installer, 'exec_command') as execute, mock.patch('builtins.print'):
                     installer.run_wix4(args)
                 self.assertIn(f'ReleaseRedistCrt64Dir={expected}', execute.call_args.args[0])

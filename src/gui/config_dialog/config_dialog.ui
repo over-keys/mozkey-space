@@ -210,13 +210,40 @@
              </widget>
             </item>
             <item row="6" column="0">
+             <widget class="QLabel" name="commitOnShortcutLabel">
+              <property name="text">
+               <string>Commit with candidate shortcut</string>
+              </property>
+              <property name="buddy">
+               <cstring>commitOnShortcutComboBox</cstring>
+              </property>
+             </widget>
+            </item>
+            <item row="6" column="1">
+             <widget class="QComboBox" name="commitOnShortcutComboBox">
+              <property name="toolTip">
+               <string>When you select a conversion candidate with a number or letter key, commit all segments through that segment.</string>
+              </property>
+              <item>
+               <property name="text">
+                <string>Disabled</string>
+               </property>
+              </item>
+              <item>
+               <property name="text">
+                <string>Enabled</string>
+               </property>
+              </item>
+             </widget>
+            </item>
+            <item row="7" column="0">
              <widget class="QLabel" name="numpadCharacterFormLabel">
               <property name="text">
                <string>Input from numpad keys</string>
               </property>
              </widget>
             </item>
-            <item row="6" column="1">
+            <item row="7" column="1">
              <widget class="QComboBox" name="numpadCharacterFormComboBox">
               <property name="minimumSize">
                <size>
@@ -344,6 +371,33 @@
              <widget class="QLabel" name="label_11">
               <property name="text">
                <string>Romaji table</string>
+              </property>
+             </widget>
+            </item>
+            <item row="2" column="0">
+             <widget class="QLabel" name="logicalLayoutSettingLabel">
+              <property name="text">
+               <string>Logical layout (romaji)</string>
+              </property>
+              <property name="buddy">
+               <cstring>logicalLayoutPresetComboBox</cstring>
+              </property>
+             </widget>
+            </item>
+            <item row="2" column="1">
+             <widget class="QComboBox" name="logicalLayoutPresetComboBox">
+              <property name="sizeAdjustPolicy">
+               <enum>QComboBox::AdjustToMinimumContentsLengthWithIcon</enum>
+              </property>
+              <property name="minimumContentsLength">
+               <number>12</number>
+              </property>
+             </widget>
+            </item>
+            <item row="2" column="2">
+             <widget class="QPushButton" name="editLogicalLayoutButton">
+              <property name="text">
+               <string>Customize...</string>
               </property>
              </widget>
             </item>
@@ -1147,7 +1201,7 @@
                 <property name="bottomMargin">
                  <number>9</number>
                 </property>
-                <item row="10" column="0" colspan="8">
+                <item row="11" column="0" colspan="8">
                  <widget class="QWidget" name="liveConversionSectionWidget">
                   <layout class="QHBoxLayout" name="horizontalLayout_liveConversionSection">
                    <property name="spacing">
@@ -1188,7 +1242,7 @@
                   </layout>
                  </widget>
                 </item>
-                <item row="15" column="0" colspan="8">
+                <item row="16" column="0" colspan="8">
                  <widget class="QWidget" name="zenzLiveCorrectionSectionWidget">
                   <layout class="QHBoxLayout" name="horizontalLayout_zenzLiveCorrectionSection">
                    <property name="spacing">
@@ -1229,7 +1283,7 @@
                   </layout>
                  </widget>
                 </item>
-                <item row="23" column="0" colspan="8">
+                <item row="24" column="0" colspan="8">
                  <widget class="QWidget" name="zenzConditionFieldsSectionWidget">
                   <layout class="QHBoxLayout" name="horizontalLayout_zenzConditionFieldsSection">
                    <property name="spacing">
@@ -1273,7 +1327,7 @@
                   </layout>
                  </widget>
                 </item>
-                <item row="30" column="0" colspan="8">
+                <item row="31" column="0" colspan="8">
                  <widget class="QWidget" name="zenzFeedbackLearningSectionWidget">
                   <layout class="QHBoxLayout" name="horizontalLayout_zenzFeedbackLearningSection">
                    <property name="spacing">
@@ -1331,7 +1385,32 @@
                   </property>
                  </widget>
                 </item>
-                <item row="11" column="0" colspan="8">
+                <item row="10" column="0" colspan="8">
+                 <layout class="QHBoxLayout" name="mitsumeSettingsLayout">
+                  <property name="spacing"><number>8</number></property>
+                  <item>
+                   <widget class="QCheckBox" name="mitsumeRankingCheckBox">
+                    <property name="toolTip">
+                     <string>Use the local model to choose spellings and segment boundaries based on what you are typing and the preceding text. Works with or without live conversion and can be combined with Zenz live correction. Unavailable with automatic conversion.</string>
+                    </property>
+                    <property name="text">
+                     <string>Use Mitsume to improve how Mozc interprets context</string>
+                    </property>
+                   </widget>
+                  </item>
+                  <item alignment="Qt::AlignRight">
+                   <widget class="QComboBox" name="mitsumeModelComboBox">
+                    <property name="accessibleName"><string>Mitsume model</string></property>
+                    <property name="toolTip">
+                     <string>Medium uses more memory and may take longer on the first press of Space. Both models run locally.</string>
+                    </property>
+                    <item><property name="text"><string>Nano (faster)</string></property></item>
+                    <item><property name="text"><string>Medium (higher accuracy)</string></property></item>
+                   </widget>
+                  </item>
+                 </layout>
+                </item>
+                <item row="12" column="0" colspan="8">
                  <widget class="QCheckBox" name="liveConversionCheckBox">
                   <property name="toolTip">
                    <string>入力中の未確定文字列を、文字が入力されるたびに自動で変換します。</string>
@@ -1341,7 +1420,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="12" column="0" colspan="3">
+                <item row="13" column="0" colspan="3">
                  <widget class="QLabel" name="liveConversionDelayLabel">
                   <property name="toolTip">
                    <string>文字入力後、ライブ変換を開始するまでの待ち時間です。0 ms にすると即時変換します。</string>
@@ -1351,7 +1430,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="12" column="3" colspan="5">
+                <item row="13" column="3" colspan="5">
                  <widget class="QSpinBox" name="liveConversionDelaySpinBox">
                   <property name="toolTip">
                    <string>文字入力後、ライブ変換を開始するまでの待ち時間です。0 ms にすると即時変換します。</string>
@@ -1360,7 +1439,7 @@
                    <number>0</number>
                   </property>
                   <property name="maximum">
-                   <number>1000</number>
+                   <number>3000</number>
                   </property>
                   <property name="singleStep">
                    <number>1</number>
@@ -1376,7 +1455,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="13" column="0" colspan="3">
+                <item row="14" column="0" colspan="3">
                  <widget class="QLabel" name="liveConversionMinKeyLengthLabel">
                   <property name="toolTip">
                    <string>ライブ変換を開始する最小文字数です。1 にすると 1 文字目からライブ変換します。</string>
@@ -1386,7 +1465,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="13" column="3" colspan="5">
+                <item row="14" column="3" colspan="5">
                  <widget class="QSpinBox" name="liveConversionMinKeyLengthSpinBox">
                   <property name="toolTip">
                    <string>ライブ変換を開始する最小文字数です。短くすると変換開始は早くなりますが、1 文字の助詞などが漢字化されやすくなります。</string>
@@ -1408,15 +1487,77 @@
                   </property>
                  </widget>
                 </item>
-                <item row="14" column="0" colspan="8">
-                 <widget class="QCheckBox" name="showLiveConversionRubyWindow">
-                  <property name="toolTip">
-                   <string>Shows the typed reading near the candidate window during live conversion.</string>
+                <item row="15" column="0" colspan="8">
+                 <layout class="QVBoxLayout" name="liveBackspaceLayout">
+                  <property name="spacing">
+                   <number>8</number>
                   </property>
-                  <property name="text">
-                   <string>Show ruby window during live conversion</string>
-                  </property>
-                 </widget>
+                  <item>
+                   <widget class="QCheckBox" name="liveBackspaceReadingCheckBox">
+                    <property name="text">
+                     <string>Show the edited clause in hiragana after Backspace</string>
+                    </property>
+                    <property name="toolTip">
+                     <string>During live conversion, press Backspace at the end of the text to delete one kana.
+The part you are editing returns to hiragana. Earlier text stays converted when possible.
+Example: 東京に → 東京 → とうきょ
+This also works with other keys assigned to the Backspace command.</string>
+                    </property>
+                   </widget>
+                  </item>
+                  <item>
+                   <layout class="QHBoxLayout" name="liveBackspaceDelayLayout">
+                    <property name="leftMargin">
+                     <number>24</number>
+                    </property>
+                    <item>
+                     <widget class="QCheckBox" name="liveBackspaceResumeCheckBox">
+                      <property name="text">
+                       <string>Resume live conversion after</string>
+                      </property>
+                      <property name="toolTip">
+                       <string>When text returns to hiragana, the delay starts from the last deletion. Live conversion then resumes.
+Turn this off to keep the hiragana until you type or convert it yourself.</string>
+                      </property>
+                     </widget>
+                    </item>
+                    <item>
+                     <widget class="QSpinBox" name="liveBackspaceDelaySpinBox">
+                      <property name="toolTip">
+                       <string>Set how long to wait after the last deletion.
+A shorter delay resumes conversion sooner. A longer delay gives you more time to edit.
+Default: 700 ms (0.7 seconds).</string>
+                      </property>
+                      <property name="suffix">
+                       <string notr="true"> ms</string>
+                      </property>
+                      <property name="minimum">
+                       <number>100</number>
+                      </property>
+                      <property name="maximum">
+                       <number>10000</number>
+                      </property>
+                      <property name="singleStep">
+                       <number>100</number>
+                      </property>
+                      <property name="value">
+                       <number>700</number>
+                      </property>
+                     </widget>
+                    </item>
+                   </layout>
+                  </item>
+                  <item>
+                   <widget class="QCheckBox" name="showLiveConversionRubyWindow">
+                    <property name="toolTip">
+                     <string>Show the original reading in a separate window so you can check what you typed even after conversion to kanji.</string>
+                    </property>
+                    <property name="text">
+                     <string>Show ruby window during live conversion</string>
+                    </property>
+                   </widget>
+                  </item>
+                 </layout>
                 </item>
                 <item row="0" column="0" colspan="3">
                  <widget class="QCheckBox" name="useAutoConversion">
@@ -1706,24 +1847,17 @@
                   </property>
                  </widget>
                 </item>
-                <item row="16" column="0" colspan="8">
-                 <layout class="QVBoxLayout" name="zenzLiveCorrectionEnableLayout">
-                  <property name="spacing">
-                   <number>4</number>
+                <item row="17" column="0" colspan="8">
+                 <widget class="QCheckBox" name="zenzLiveCorrectionCheckBox">
+                  <property name="toolTip">
+                   <string>ライブ変換、またはライブ変換 OFF 時の Space 変換に Zenz 補正を適用します。</string>
                   </property>
-                  <item>
-                   <widget class="QCheckBox" name="zenzLiveCorrectionCheckBox">
-                    <property name="toolTip">
-                     <string>ライブ変換、またはライブ変換 OFF 時の Space 変換に Zenz 補正を適用します。</string>
-                    </property>
-                    <property name="text">
-                     <string>Zenz 補正を有効にする</string>
-                    </property>
-                   </widget>
-                  </item>
-                 </layout>
+                  <property name="text">
+                   <string>Zenz 補正を有効にする</string>
+                  </property>
+                 </widget>
                 </item>
-                <item row="17" column="0" colspan="3">
+                <item row="18" column="0" colspan="3">
                  <widget class="QLabel" name="zenzLiveCorrectionDelayLabel">
                   <property name="toolTip">
                    <string>ライブ変換または Space 変換の後、Zenz 補正を開始するまでの待ち時間です。ライブ変換用と Space 変換用の値は別々に保存されます。</string>
@@ -1733,7 +1867,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="17" column="3" colspan="5">
+                <item row="18" column="3" colspan="5">
                  <widget class="QSpinBox" name="zenzLiveCorrectionDelaySpinBox">
                   <property name="toolTip">
                    <string>ライブ変換または Space 変換の後、Zenz 補正を開始するまでの待ち時間です。ライブ変換用と Space 変換用の値は別々に保存されます。0 ms にすると即時補正します。</string>
@@ -1758,7 +1892,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="18" column="0" colspan="3">
+                <item row="19" column="0" colspan="3">
                  <widget class="QLabel" name="zenzLiveCorrectionMinKeyLengthLabel">
                   <property name="toolTip">
                    <string>Zenz 補正を開始する最小文字数です。短くすると補正機会は増えますが、誤補正も増える可能性があります。</string>
@@ -1768,7 +1902,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="18" column="3" colspan="5">
+                <item row="19" column="3" colspan="5">
                  <widget class="QSpinBox" name="zenzLiveCorrectionMinKeyLengthSpinBox">
                   <property name="toolTip">
                    <string>Zenz 補正を開始する最小文字数です。</string>
@@ -1790,7 +1924,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="19" column="0" colspan="8">
+                <item row="20" column="0" colspan="8">
                  <widget class="QCheckBox" name="zenzDeferLiveConversionDisplayCheckBox">
                   <property name="toolTip">
                    <string>Zenz 補正が実行される場合、補正結果が確定するまで通常の Mozc 変換結果を表示しません。Zenz が採用されなかった場合は Mozc 結果を表示します。</string>
@@ -1800,7 +1934,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="20" column="0" colspan="3">
+                <item row="21" column="0" colspan="3">
                  <widget class="QLabel" name="zenzDeferredPresentationTimeoutLabel">
                   <property name="toolTip">
                    <string>「通常の変換結果を表示しない」が有効な場合、Zenz 補正要求の送信後、この時間以内に結果が返らなければ、その回の Zenz 補正を中止して通常の Mozc 変換結果を表示します。</string>
@@ -1810,7 +1944,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="20" column="3" colspan="5">
+                <item row="21" column="3" colspan="5">
                  <widget class="QSpinBox" name="zenzDeferredPresentationTimeoutSpinBox">
                   <property name="toolTip">
                    <string>「通常の変換結果を表示しない」が有効な場合、Zenz 補正要求の送信後、この時間以内に結果が返らなければ、その回の Zenz 補正を中止して通常の Mozc 変換結果を表示します。</string>
@@ -1832,7 +1966,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="21" column="0" colspan="8">
+                <item row="22" column="0" colspan="8">
                  <widget class="QWidget" name="zenzAdoptionCriteriaSectionWidget">
                   <layout class="QHBoxLayout" name="horizontalLayout_zenzAdoptionCriteriaSection">
                    <property name="spacing">
@@ -1873,7 +2007,7 @@
                   </layout>
                  </widget>
                 </item>
-                <item row="22" column="0" colspan="8">
+                <item row="23" column="0" colspan="8">
                  <layout class="QVBoxLayout" name="zenzAdoptionCriteriaLayout">
                   <property name="spacing">
                    <number>4</number>
@@ -1900,7 +2034,7 @@
                   </item>
                  </layout>
                 </item>
-                <item row="24" column="0" colspan="3">
+                <item row="25" column="0" colspan="3">
                  <widget class="QLabel" name="zenzLiveCorrectionProfileLabel">
                   <property name="toolTip">
                    <string>U+EE03 profile として Zenzai v3/v3.2 のプロンプトに渡します。</string>
@@ -1910,7 +2044,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="24" column="3" colspan="5">
+                <item row="25" column="3" colspan="5">
                  <widget class="QLineEdit" name="zenzLiveCorrectionProfileLineEdit">
                   <property name="toolTip">
                    <string>例: 技術文書を書く日本語ユーザー。空欄なら送信しません。</string>
@@ -1923,7 +2057,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="25" column="0" colspan="3">
+                <item row="26" column="0" colspan="3">
                  <widget class="QLabel" name="zenzLiveCorrectionTopicLabel">
                   <property name="toolTip">
                    <string>U+EE04 topic として Zenzai v3/v3.2 のプロンプトに渡します。experimental です。</string>
@@ -1933,7 +2067,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="25" column="3" colspan="5">
+                <item row="26" column="3" colspan="5">
                  <widget class="QLineEdit" name="zenzLiveCorrectionTopicLineEdit">
                   <property name="toolTip">
                    <string>例: Mozc、Rust、会計、法律。空欄なら送信しません。</string>
@@ -1946,7 +2080,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="26" column="0" colspan="3">
+                <item row="27" column="0" colspan="3">
                  <widget class="QLabel" name="zenzLiveCorrectionStyleLabel">
                   <property name="toolTip">
                    <string>U+EE05 style として Zenzai v3/v3.2 のプロンプトに渡します。experimental です。</string>
@@ -1956,7 +2090,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="26" column="3" colspan="5">
+                <item row="27" column="3" colspan="5">
                  <widget class="QLineEdit" name="zenzLiveCorrectionStyleLineEdit">
                   <property name="toolTip">
                    <string>例: 技術文書、ビジネス、口語、常体。空欄なら送信しません。</string>
@@ -1969,7 +2103,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="27" column="0" colspan="3">
+                <item row="28" column="0" colspan="3">
                  <widget class="QLabel" name="zenzLiveCorrectionSettingsLabel">
                   <property name="toolTip">
                    <string>U+EE06 settings として Zenzai v3/v3.2 のプロンプトに渡します。experimental です。</string>
@@ -1979,7 +2113,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="27" column="3" colspan="5">
+                <item row="28" column="3" colspan="5">
                  <widget class="QLineEdit" name="zenzLiveCorrectionSettingsLineEdit">
                   <property name="toolTip">
                    <string>例: 専門用語を優先。空欄なら送信しません。</string>
@@ -1992,7 +2126,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="28" column="0" colspan="8">
+                <item row="29" column="0" colspan="8">
                  <widget class="QCheckBox" name="zenzLiveCorrectionRightContextCheckBox">
                   <property name="toolTip">
                    <string>クライアントからカーソル右側テキストが渡された場合、U+EE07 right context として Zenzai v3.2 のプロンプトに含めます。</string>
@@ -2002,7 +2136,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="29" column="0" colspan="3">
+                <item row="30" column="0" colspan="3">
                  <widget class="QLabel" name="zenzLiveCorrectionRightContextLengthLabel">
                   <property name="toolTip">
                    <string>Zenz 右文脈として使う最大文字数です。</string>
@@ -2012,7 +2146,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="29" column="3" colspan="5">
+                <item row="30" column="3" colspan="5">
                  <widget class="QSpinBox" name="zenzLiveCorrectionRightContextLengthSpinBox">
                   <property name="toolTip">
                    <string>カーソル右側テキストが取得できる場合だけ使われます。0 文字なら送信しません。</string>
@@ -2037,7 +2171,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="31" column="0" colspan="8">
+                <item row="32" column="0" colspan="8">
                  <widget class="QCheckBox" name="zenzMozcHistoryLearningCheckBox">
                   <property name="toolTip">
                    <string>Zenz 補正を明示的に確定した場合、Mozc の通常変換履歴へ追加学習します。Zenz feedback の記録設定とは独立しています。Mozc 履歴学習が読み取り専用・無効の場合や、シークレット・保護入力では書き込みません。</string>
@@ -2047,7 +2181,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="32" column="0" colspan="8">
+                <item row="33" column="0" colspan="8">
                  <widget class="QWidget" name="zenzFeedbackLearningSubsectionWidget">
                   <layout class="QHBoxLayout" name="horizontalLayout_zenzFeedbackLearningSubsection">
                    <property name="spacing"><number>6</number></property>
@@ -2074,7 +2208,7 @@
                   </layout>
                  </widget>
                 </item>
-                <item row="33" column="0" colspan="8">
+                <item row="34" column="0" colspan="8">
                  <widget class="QCheckBox" name="zenzFeedbackRecordingCheckBox">
                   <property name="toolTip">
                    <string>Zenz 補正の採用・却下をローカルの feedback データに記録します。保存済みデータを変換へ自動適用するかどうか、および Mozc 履歴へ追加学習するかどうかとは独立しています。</string>
@@ -2084,7 +2218,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="34" column="0" colspan="8">
+                <item row="35" column="0" colspan="8">
                  <widget class="QCheckBox" name="zenzFeedbackReuseCheckBox">
                   <property name="toolTip">
                    <string>保存された採用・却下データに基づく候補順位の補正、保存済み補正の再利用、自動ブロックを有効にします。記録を停止しても既存データを利用できます。明示的な手動ブロックはこの設定がオフでも有効です。</string>
@@ -2094,7 +2228,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="35" column="0" colspan="8">
+                <item row="36" column="0" colspan="8">
                  <widget class="QCheckBox" name="zenzFeedbackAutoBlockCheckBox">
                   <property name="toolTip">
                    <string>同じ読み・同じ文脈クラス・同じ Zenz 補正について、拒否回数と拒否割合の両方が設定値以上になった場合に表示を抑制します。自動ブロック中も Zenz の内部生成と最終確定との比較を続け、一致が増えて拒否割合が下がれば自動解除します。通常の Mozc 候補から削除する機能ではありません。</string>
@@ -2104,7 +2238,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="36" column="0" colspan="3">
+                <item row="37" column="0" colspan="3">
                  <widget class="QLabel" name="zenzFeedbackAutoBlockRejectThresholdLabel">
                   <property name="toolTip">
                    <string>自動ブロック判定に必要な最低拒否回数です。拒否割合の条件も同時に満たした場合だけ自動ブロックします。設定変更は既存のフィードバック学習データにも動的に反映されます。</string>
@@ -2114,7 +2248,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="36" column="3" colspan="5">
+                <item row="37" column="3" colspan="5">
                  <widget class="QSpinBox" name="zenzFeedbackAutoBlockRejectThresholdSpinBox">
                   <property name="toolTip">
                    <string>自動ブロック判定に必要な最低拒否回数です。</string>
@@ -2136,7 +2270,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="37" column="0" colspan="3">
+                <item row="38" column="0" colspan="3">
                  <widget class="QLabel" name="zenzFeedbackAutoBlockMinimumRejectPercentageLabel">
                   <property name="toolTip">
                    <string>採用回数と通常拒否回数の合計に占める拒否の最低割合です。最低拒否回数の条件も同時に満たした場合だけ自動ブロックします。</string>
@@ -2146,7 +2280,7 @@
                   </property>
                  </widget>
                 </item>
-                <item row="37" column="3" colspan="5">
+                <item row="38" column="3" colspan="5">
                  <widget class="QSpinBox" name="zenzFeedbackAutoBlockMinimumRejectPercentageSpinBox">
                   <property name="toolTip">
                    <string>自動ブロック判定に必要な最低拒否割合です。拒否割合は「通常拒否 ÷ (採用 + 通常拒否)」で計算します。</string>
@@ -2168,18 +2302,18 @@
                   </property>
                  </widget>
                 </item>
-                <item row="38" column="0" colspan="8">
+                <item row="39" column="0" colspan="8">
                  <widget class="QCheckBox" name="zenzFeedbackMinKeyLengthCheckBox">
                   <property name="text"><string>短い読みでは Zenz feedback を自動適用しない</string></property>
                   <property name="toolTip"><string>読み全体が設定文字数未満の場合、採用・却下は記録しますが、候補順位の補正・保存済み補正の再利用・自動ブロックを行いません。明示的な手動ブロックは有効です。</string></property>
                  </widget>
                 </item>
-                <item row="39" column="0" colspan="3">
+                <item row="40" column="0" colspan="3">
                  <widget class="QLabel" name="zenzFeedbackMinKeyLengthLabel">
                   <property name="text"><string>フィードバックを適用する最小読み文字数</string></property>
                  </widget>
                 </item>
-                <item row="39" column="3" colspan="5">
+                <item row="40" column="3" colspan="5">
                  <widget class="QSpinBox" name="zenzFeedbackMinKeyLengthSpinBox">
                   <property name="minimum"><number>1</number></property>
                   <property name="maximum"><number>20</number></property>
@@ -2187,14 +2321,14 @@
                   <property name="suffix"><string> 文字以上</string></property>
                  </widget>
                 </item>
-                <item row="40" column="0" colspan="3">
+                <item row="41" column="0" colspan="3">
                  <widget class="QLabel" name="zenzFeedbackDataLabel">
                   <property name="text">
                    <string>フィードバック学習データ</string>
                   </property>
                  </widget>
                 </item>
-                <item row="40" column="3" colspan="5">
+                <item row="41" column="3" colspan="5">
                  <widget class="QPushButton" name="editZenzFeedbackButton">
                   <property name="toolTip">
                    <string>Zenz 補正の採用・却下・手動ブロックの履歴を確認、検索、インポート、エクスポート、削除します。Mozc の通常変換履歴に追加学習した内容は管理対象外です。</string>
@@ -3942,10 +4076,14 @@
   <tabstop>yenSignComboBox</tabstop>
   <tabstop>spaceCharacterFormComboBox</tabstop>
   <tabstop>selectionShortcutModeComboBox</tabstop>
+  <tabstop>commitOnShortcutComboBox</tabstop>
   <tabstop>numpadCharacterFormComboBox</tabstop>
   <tabstop>keymapSettingComboBox</tabstop>
   <tabstop>editKeymapButton</tabstop>
+  <tabstop>romanTablePresetComboBox</tabstop>
   <tabstop>editRomanTableButton</tabstop>
+  <tabstop>logicalLayoutPresetComboBox</tabstop>
+  <tabstop>editLogicalLayoutButton</tabstop>
   <tabstop>historyLearningLevelComboBox</tabstop>
   <tabstop>clearUserHistoryButton</tabstop>
   <tabstop>editUserDictionaryButton</tabstop>
@@ -3980,9 +4118,14 @@
   <tabstop>useJapaneseLayout</tabstop>
   <tabstop>autoSwitchCompositionMode</tabstop>
   <tabstop>showCandidateWindowOnInitialConversionCheckBox</tabstop>
+  <tabstop>mitsumeRankingCheckBox</tabstop>
+  <tabstop>mitsumeModelComboBox</tabstop>
   <tabstop>liveConversionCheckBox</tabstop>
   <tabstop>liveConversionDelaySpinBox</tabstop>
   <tabstop>liveConversionMinKeyLengthSpinBox</tabstop>
+  <tabstop>liveBackspaceReadingCheckBox</tabstop>
+  <tabstop>liveBackspaceResumeCheckBox</tabstop>
+  <tabstop>liveBackspaceDelaySpinBox</tabstop>
   <tabstop>showLiveConversionRubyWindow</tabstop>
   <tabstop>zenzLiveCorrectionCheckBox</tabstop>
   <tabstop>zenzLiveCorrectionDelaySpinBox</tabstop>

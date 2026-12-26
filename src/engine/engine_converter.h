@@ -45,6 +45,7 @@
 #include "converter/candidate.h"
 #include "converter/converter_interface.h"
 #include "converter/segments.h"
+#include "dictionary/pos_matcher.h"
 #include "engine/candidate_list.h"
 #include "engine/engine_converter_interface.h"
 #include "protocol/commands.pb.h"
@@ -62,7 +63,9 @@ class EngineConverter : public EngineConverterInterface {
   EngineConverter(std::shared_ptr<const ConverterInterface> converter,
                   std::shared_ptr<const commands::Request> request,
                   std::shared_ptr<const config::Config> config);
-  explicit EngineConverter(std::shared_ptr<const ConverterInterface> converter);
+  explicit EngineConverter(
+      std::shared_ptr<const ConverterInterface> converter,
+      std::optional<dictionary::PosMatcher> pos_matcher = std::nullopt);
   EngineConverter(const EngineConverter&) = delete;
 
   // Checks if the current state is in the state bitmap.
@@ -72,6 +75,23 @@ class EngineConverter : public EngineConverterInterface {
   // Convert functions make it active and Cancel, Reset and Commit
   // functions make it deactive.
   bool IsActive() const override;
+  bool HasLocalPin(absl::string_view key) const override;
+  bool IsSuppressedPair(absl::string_view key,
+                        absl::string_view value) const override;
+  bool HasLocalLexiconView() const override { return local_view_; }
+  bool LocalLexiconCurrent(
+      const config::Config* event = nullptr) const override {
+    if (!local_view_) return true;
+    if (!local_scope_ || request_->is_incognito_mode()) return false;
+    // A prediction may still contain IDs from the original suggestion.
+    if ((retained_local_suggestion_ || local_scope_->type == RequestType::SUGGESTION) &&
+        (!config_->use_dictionary_suggest() ||
+         (event && event->has_use_dictionary_suggest() &&
+          !event->use_dictionary_suggest()))) {
+      return false;
+    }
+    return converter_->LocalScopeCurrent(*local_scope_, *config_);
+  }
 
   // Returns the default conversion preferences to be used for custom
   // conversion.
@@ -79,6 +99,9 @@ class EngineConverter : public EngineConverterInterface {
 
   // Sends a conversion request to the converter.
   // Brings base class overloads into scope to avoid name hiding.
+  std::shared_ptr<MitsumeRanking> PrepareMitsume(
+      const composer::Composer& composer,
+      const commands::Context& context) const override;
   using EngineConverterInterface::Convert;
   bool Convert(const composer::Composer& composer,
                const commands::Context& context,
@@ -243,6 +266,8 @@ class EngineConverter : public EngineConverterInterface {
                        absl::string_view value) const override;
   bool PromotePinnedCandidate(int candidate_id, absl::string_view reading,
                               absl::string_view value) override;
+  bool BuildLiveBackspacePreedit(const commands::Preedit& shown,
+                                  commands::Preedit* out) const override;
   bool GetSelectedProperNounSpans(
       std::vector<converter::ProperNounSpan>* spans) const override;
   bool GetSelectedUserDictionarySpans(
@@ -277,11 +302,15 @@ class EngineConverter : public EngineConverterInterface {
   void SegmentFocusLeftEdge() override;
 
   // Resizes the focused segment.
+  void ResizeAtKey(const composer::Composer& composer, bool expand,
+                   bool eligible) override;
   void SegmentWidthExpand(const composer::Composer& composer) override;
   void SegmentWidthShrink(const composer::Composer& composer) override;
 
   // Moves the focus of candidates.
   void CandidateNext(const composer::Composer& composer) override;
+  void CandidateNextAtKey(const composer::Composer& composer,
+                          const commands::Context* current) override;
   void CandidateNextPage() override;
   void CandidatePrev() override;
   void CandidatePrevPage() override;
@@ -292,9 +321,13 @@ class EngineConverter : public EngineConverterInterface {
   void CandidateMoveToId(int id, const composer::Composer& composer) override;
   // Moves the focus to the index from the beginning of the current page.
   void CandidateMoveToPageIndex(size_t index) override;
+  std::optional<size_t> CandidateShortcutIndex(char shortcut) const override;
+  bool CanCommitShortcutSelection(size_t app_owned_page_size) const override;
+
   // Moves the focus to the candidate represented by the shortcut.  If
   // the shortcut is not bound with any candidate, false is returned.
-  bool CandidateMoveToShortcut(char shortcut) override;
+  bool CandidateMoveToShortcut(char shortcut,
+                               size_t app_owned_page_size = 0) override;
 
   // Operation for the candidate list.
   void SetCandidateListVisible(bool visible) override;
@@ -378,6 +411,10 @@ class EngineConverter : public EngineConverterInterface {
   // c.f. CommitSuggestionInternal
   size_t GetConsumedPreeditSize(size_t index, size_t size) const;
 
+  // Inspect [begin, end) without executing the selected command.
+  std::optional<converter::Candidate::Command> FindCommandCandidate(
+      size_t begin, size_t end) const;
+
   // Performs the command if the command candidate is selected.  True
   // is returned if a command is performed.
   bool MaybePerformCommandCandidate(size_t index, size_t size);
@@ -402,7 +439,8 @@ class EngineConverter : public EngineConverterInterface {
 
   // If focus_id is pointing to the last of suggestions,
   // call StartPrediction().
-  void MaybeExpandPrediction(const composer::Composer& composer);
+  void MaybeExpandPrediction(const composer::Composer& composer,
+                             const commands::Context* current);
 
   // Returns the value of candidate to be used by the converter.
   std::string GetSelectedCandidateValue(size_t segment_index) const;
@@ -425,7 +463,8 @@ class EngineConverter : public EngineConverterInterface {
                                 size_t* consumed_key_size);
 
   void SegmentFocusInternal(size_t segment_index);
-  void ResizeSegmentWidth(const composer::Composer& composer, int delta);
+  void ResizeSegmentWidth(const composer::Composer& composer, int delta,
+                          bool eligible = false);
 
   void FillConversion(commands::Preedit* preedit) const;
   void FillResult(commands::Result* result) const;
@@ -461,6 +500,8 @@ class EngineConverter : public EngineConverterInterface {
   static constexpr size_t kMaxExternalLearningRevertEntries = 1;
 
   std::shared_ptr<const ConverterInterface> converter_;
+  // Non-owning view of this converter's own data. Clones share converter_.
+  std::optional<dictionary::PosMatcher> pos_matcher_;
 
   // Revert snapshots for external learning. These are deliberately separate
   // from |segments_| so external history learning never changes visible
@@ -500,6 +541,10 @@ class EngineConverter : public EngineConverterInterface {
   // Do not confuse this with a normally generated prediction candidate.
   // Reset on new prediction/conversion, cancel, and commit.
   bool focused_suggestion_for_learning_ = false;
+  std::shared_ptr<const LocalLexiconScope> local_scope_;
+  // True if a merged list still includes dictionary suggestions.
+  bool retained_local_suggestion_ = false;
+  bool local_view_ = false;
 
   // Default conversion preferences.
   ConversionPreferences conversion_preferences_;

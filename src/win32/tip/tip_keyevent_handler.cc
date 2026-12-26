@@ -57,6 +57,8 @@
 #include "win32/tip/tip_zenz_context_request.h"
 #include "win32/tip/tip_text_service.h"
 #include "win32/tip/tip_thread_context.h"
+#include "win32/tip/tip_ui_element_delegate.h"
+#include "win32/tip/tip_ui_element_manager.h"
 
 namespace mozc {
 namespace win32 {
@@ -229,6 +231,22 @@ void FillMozcContextCommon(TipTextService* text_service, ITfContext* context,
     mozc_context->set_vertical_writing(true);
   }
 
+  // A registered candidate UI with Show(FALSE) is not drawn by Mozkey.
+  // Its consumer receives the fixed-page, flattened TSF list. A missing UI
+  // element is different from an app-owned element; do not infer ownership
+  // from the absence of a window. Read our existing local UI element state,
+  // without a new TSF edit session or a server round trip.
+  if (private_context != nullptr) {
+    ITfUIElement* candidate_ui =
+        private_context->GetUiElementManager()->GetElement(
+            TipUiElementManager::kCandidateWindow);
+    BOOL shown = TRUE;
+    if (candidate_ui != nullptr &&
+        SUCCEEDED(candidate_ui->IsShown(&shown)) && !shown) {
+      mozc_context->set_app_owned_candidate_page_size(kTsfCandidatePageSize);
+    }
+  }
+
   wil::com_ptr_nothrow<ITfContextView> context_view;
   if (FAILED(context->GetActiveView(&context_view))) {
     return;
@@ -389,7 +407,8 @@ HRESULT OnTestKey(TipTextService* text_service, ITfContext* context,
 void FillMozcContextForOnKey(
     TipTextService* text_service, ITfContext* context,
     const TipSurroundingTextInfo* generic_info,
-    const TipZenzContextRequest& zenz_context_request, Context* mozc_context) {
+    const TipZenzContextRequest& zenz_context_request, Context* mozc_context,
+    bool& typing_sound_scope_blocked) {
   FillMozcContextCommon(text_service, context, mozc_context);
 
   // The legacy generic surrounding-text read is performed by OnKey before the
@@ -412,6 +431,12 @@ void FillMozcContextForOnKey(
   if (generic_info->is_password_input_scope) {
     mozc_context->set_input_field_type(Context::PASSWORD);
     return;
+  }
+
+  if (generic_info->local_lexicon_normal_input &&
+      !generic_info->is_private_input_scope &&
+      !generic_info->used_legacy_imm32_fallback) {
+    mozc_context->set_local_lexicon_normal_input(true);
   }
 
   std::string generic_preceding;
@@ -458,6 +483,11 @@ void FillMozcContextForOnKey(
           native_lengths.following, &extended_info);
   const bool has_trusted_extended_info =
       has_extended_info && !extended_info.used_legacy_imm32_fallback;
+  // Reuse any veto from an already requested, trusted extended TSF read.
+  // This is audio-only; leave all conversion and context fields unchanged.
+  if (has_trusted_extended_info && extended_info.typing_sound_scope_blocked) {
+    typing_sound_scope_blocked = true;
+  }
 
   if (zenz_context_request.preceding_length > 0) {
     const bool use_extended_preceding =
@@ -485,6 +515,12 @@ void FillMozcContextForOnKey(
           TakeLeadingZenzContextCharacters(
               source, zenz_context_request.following_length));
     }
+  }
+
+  if (has_trusted_extended_info &&
+      TipSurroundingTextUtil::VerifiedEmptySurroundings(*generic_info,
+                                                       extended_info)) {
+    mozc_context->set_verified_empty_surroundings(true);
   }
 }
 
@@ -667,9 +703,23 @@ HRESULT OnKey(TipTextService* text_service, ITfContext* context,
         Win32KeyboardInterface::CreateDefault());
 
     Context mozc_context;
+    bool typing_sound_scope_blocked =
+        has_generic_info && generic_info.typing_sound_scope_blocked;
     FillMozcContextForOnKey(
         text_service, context, has_generic_info ? &generic_info : nullptr,
-        zenz_context_request, &mozc_context);
+        zenz_context_request, &mozc_context, typing_sound_scope_blocked);
+
+    // Reuse scope vetoes from the existing reads, but do not require a
+    // surrounding-text read to succeed. Unknown scopes may play audio;
+    // explicit sensitive scopes must not. No additional IPC is needed.
+    // The converted KeyEvent is filtered again at the server boundary.
+    if (open && is_key_down && !typing_sound_scope_blocked &&
+        !keyboard_status.IsPressed(VK_CONTROL) &&
+        !keyboard_status.IsPressed(VK_MENU) &&
+        !keyboard_status.IsPressed(VK_LWIN) &&
+        !keyboard_status.IsPressed(VK_RWIN)) {
+      mozc_context.set_request_typing_sound(true);
+    }
 
     InputState next_state;
     const KeyEventHandlerResult result = KeyEventHandler::ImeToAsciiEx(

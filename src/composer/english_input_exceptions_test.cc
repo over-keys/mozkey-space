@@ -1,6 +1,8 @@
 #include "composer/english_input_exceptions.h"
 
+#include <memory>
 #include <string>
+#include <utility>
 
 #include "protocol/config.pb.h"
 #include "testing/gunit.h"
@@ -65,6 +67,52 @@ TEST(EnglishInputExceptionsTest, ValidateAndRejectDuplicates) {
   EXPECT_EQ(EnglishInputExceptions::Find(cfg, "github"), nullptr);
 }
 
+TEST(EnglishInputExceptionsTest, PreferredAllowsOnlyInternalAsciiSpaces) {
+  using Rules = EnglishInputExceptions;
+  EXPECT_TRUE(Rules::IsValidPreferred("Visual Studio"));
+  EXPECT_TRUE(Rules::IsValidPreferred("A  B"));
+  EXPECT_TRUE(Rules::IsValidPreferred("C++"));
+  EXPECT_TRUE(Rules::IsValidPreferred("A"));
+  EXPECT_TRUE(Rules::IsValidPreferred(std::string(126, 'A') + " B"));
+  EXPECT_FALSE(Rules::IsValidPreferred(std::string(127, 'A') + " B"));
+  EXPECT_FALSE(Rules::IsValidPreferred(""));
+  EXPECT_FALSE(Rules::IsValidPreferred(" "));
+  EXPECT_FALSE(Rules::IsValidPreferred("   "));
+  EXPECT_FALSE(Rules::IsValidPreferred(" A"));
+  EXPECT_FALSE(Rules::IsValidPreferred("A "));
+  EXPECT_FALSE(Rules::IsValidPreferred("A\xE3\x80\x80" "B"));
+  for (int byte = 0; byte <= 0xff; ++byte) {
+    const std::string value = std::string("A") + static_cast<char>(byte) + "B";
+    EXPECT_EQ(Rules::IsValidPreferred(value), byte >= 0x20 && byte <= 0x7e)
+        << byte;
+  }
+  EXPECT_FALSE(Rules::IsValidInput("visual studio"));
+}
+
+TEST(EnglishInputExceptionsTest, MultiwordSurfacesPersistAndMatchExactly) {
+  using Rules = EnglishInputExceptions;
+  for (const auto mode : {Entry::AUTO_ASCII, Entry::CANDIDATE_ONLY}) {
+    config::Config cfg;
+    cfg.set_enable_english_input_exceptions(true);
+    auto* rule = cfg.add_english_input_exceptions();
+    rule->set_input("visualstudio");
+    rule->set_preferred("Visual Studio");
+    rule->set_behavior(mode);
+    config::Config restored;
+    ASSERT_TRUE(restored.ParseFromString(cfg.SerializeAsString()));
+    const Rules::Index index(restored);
+    const auto* found = Rules::Find(restored, "visualstudio");
+    ASSERT_NE(found, nullptr);
+    EXPECT_EQ(found->preferred(), "Visual Studio");
+    EXPECT_EQ(found->behavior(), mode);
+    EXPECT_EQ(index.Find("visualstudio"), found);
+    EXPECT_EQ(Rules::Find(restored, "visual studio"), nullptr);
+    EXPECT_EQ(index.Find("visual studio"), nullptr);
+    EXPECT_EQ(Rules::Find(restored, "visualstudiono"), nullptr);
+    EXPECT_EQ(index.Find("visualstudiono"), nullptr);
+  }
+}
+
 TEST(EnglishInputExceptionsTest, IndexedLookupPreservesFailClosedSemantics) {
   config::Config cfg;
   cfg.set_enable_english_input_exceptions(true);
@@ -77,7 +125,7 @@ TEST(EnglishInputExceptionsTest, IndexedLookupPreservesFailClosedSemantics) {
   disabled->set_enabled(false);
   auto* invalid = cfg.add_english_input_exceptions();
   invalid->set_input("gitlab");
-  invalid->set_preferred("not allowed spaces");
+  invalid->set_preferred("not\tallowed");
   auto* duplicate = cfg.add_english_input_exceptions();
   duplicate->set_input("github");
   duplicate->set_preferred("Other");
@@ -90,6 +138,41 @@ TEST(EnglishInputExceptionsTest, IndexedLookupPreservesFailClosedSemantics) {
   EXPECT_EQ(index.Find("githubno"), nullptr);
   EXPECT_EQ(index.Find("sushi"), nullptr);  // Never infer English.
   EXPECT_EQ(index.Find("github"), EnglishInputExceptions::Find(cfg, "github"));
+}
+
+TEST(EnglishInputExceptionsTest, ProperSuffixesRetainConfigOrder) {
+  config::Config cfg;
+  cfg.set_enable_english_input_exceptions(true);
+  const auto add = [&](const char* input, const char* preferred,
+                       Entry::Behavior behavior, bool enabled) {
+    auto* entry = cfg.add_english_input_exceptions();
+    entry->set_input(input);
+    entry->set_preferred(preferred);
+    entry->set_behavior(behavior);
+    entry->set_enabled(enabled);
+  };
+  add("bar", "Bar", Entry::AUTO_ASCII, true);
+  add("foobar", "Foo Bar", Entry::AUTO_ASCII, true);
+  add("ar", "AR", Entry::CANDIDATE_ONLY, true);
+  add("obar", "Obar", Entry::AUTO_ASCII, true);
+  add("obar", "Other", Entry::AUTO_ASCII, false);
+  add("oofoobar", "invalid\tvalue", Entry::AUTO_ASCII, true);
+  add("oobar", "Oobar", Entry::AUTO_ASCII, false);
+  auto snapshot = std::make_shared<const config::Config>(cfg);
+  const EnglishInputExceptions::Index index(snapshot);
+  snapshot.reset();  // The owning index retains all returned entries.
+  const auto matches = index.FindAutoAsciiSuffixes("xoofoobar");
+  ASSERT_EQ(matches.size(), 2);
+  EXPECT_EQ(matches[0]->input(), "bar");
+  EXPECT_EQ(matches[1]->input(), "foobar");
+  EXPECT_EQ(matches[1]->preferred(), "Foo Bar");
+  ASSERT_EQ(index.FindAutoAsciiSuffixes("foobar").size(), 1);
+  EXPECT_TRUE(index.FindAutoAsciiSuffixes("bar").empty());
+  EXPECT_TRUE(index.FindAutoAsciiSuffixes("xfoobaR").empty());
+  EXPECT_TRUE(index.FindAutoAsciiSuffixes("xfoob ar").empty());
+  cfg.set_enable_english_input_exceptions(false);
+  const EnglishInputExceptions::Index disabled(cfg);
+  EXPECT_TRUE(disabled.FindAutoAsciiSuffixes("xfoobar").empty());
 }
 
 TEST(EnglishInputExceptionsTest, IndexedLookupHandles4096AndRejects4097) {

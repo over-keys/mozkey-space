@@ -1,0 +1,114 @@
+load("//:build_defs.bzl", "mozc_cc_library", "mozc_cc_test")
+
+package(default_visibility = [
+    "//engine:__pkg__",
+    "//session:__pkg__",
+])
+
+mozc_cc_library(
+    name = "evidence",
+    srcs = ["evidence.cc"],
+    hdrs = ["evidence.h"],
+    deps = ["//base:util"],
+)
+
+mozc_cc_library(
+    name = "worker",
+    srcs = ["worker.cc"],
+    hdrs = ["worker.h"],
+    deps = [":evidence"],
+)
+
+mozc_cc_library(
+    name = "protocol",
+    srcs = ["protocol.cc"],
+    hdrs = ["protocol.h"],
+    deps = [
+        ":evidence",
+        ":worker",
+        "//base:util",
+        "@com_google_protobuf//:json",
+        "@com_google_protobuf//:protobuf",
+    ],
+)
+
+mozc_cc_library(
+    name = "nano_win",
+    srcs = ["nano_win.cc"],
+    hdrs = ["nano_win.h"],
+    linkopts = ["Bcrypt.lib"],
+    target_compatible_with = ["@platforms//os:windows"],
+    deps = [
+        ":protocol",
+        ":worker",
+        "//base:system_util",
+        "//base/win32:wide_char",
+    ],
+)
+
+mozc_cc_test(
+    name = "worker_test",
+    size = "small",
+    srcs = ["worker_test.cc"],
+    deps = [
+        ":protocol",
+        ":worker",
+        "//testing:gunit_main",
+    ],
+)
+
+mozc_cc_library(
+    name = "mac_runtime",
+    srcs = ["mac_runtime.cc"],
+    hdrs = ["mac_runtime.h"],
+    local_defines = select({
+        "//mac/installer/mitsume_runtime:enabled": ["MOZKEY_MACOS_MITSUME"],
+        "//conditions:default": [],
+    }) + select({
+        "//mac/installer/mitsume_runtime:with_medium": ["MOZKEY_MACOS_MITSUME_MEDIUM"],
+        "//conditions:default": [],
+    }),
+    target_compatible_with = ["@platforms//os:macos"],
+    visibility = [
+        "//gui/config_dialog:__pkg__",
+        "//mac:__pkg__",
+    ],
+    deps = ["//base:system_util"],
+)
+
+mozc_cc_library(
+    name = "nano_process",
+    srcs = ["nano_process.cc"],
+    hdrs = ["nano_process.h"],
+    target_compatible_with = ["@platforms//os:macos"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":protocol",
+        ":worker",
+    ],
+)
+
+mozc_cc_library(
+    name = "nano_mac",
+    srcs = ["nano_mac.cc"],
+    hdrs = ["nano_mac.h"],
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [
+        ":mac_runtime",
+        ":nano_process",
+        ":worker",
+        "//base:system_util",
+    ],
+)
+
+mozc_cc_test(
+    name = "nano_process_test",
+    size = "small",
+    srcs = ["nano_process_test.cc"],
+    target_compatible_with = ["@platforms//os:macos"],
+    deps = [
+        ":mac_runtime",
+        ":nano_process",
+        ":worker",
+    ],
+)

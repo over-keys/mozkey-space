@@ -82,9 +82,15 @@ class Engine : public EngineInterface {
 
   std::unique_ptr<engine::EngineConverterInterface> CreateEngineConverter()
       const override {
+    if (converter_) {
+      return std::make_unique<engine::EngineConverter>(
+          converter_, converter_->modules().GetPosMatcher());
+    }
     return std::make_unique<engine::EngineConverter>(GetConverter());
   }
 
+  commands::LocalLexiconReport GetLocalLexiconReport(
+      const config::Config& cfg) const override;
   void ApplyConfig(const config::Config& previous,
                    const config::Config& current) override;
 

@@ -236,6 +236,10 @@ message KeyEvent {
     RIGHT_ALT = 512;
     RIGHT_SHIFT = 1024;
     CAPS = 2048;
+    // Physical macOS Command is distinct from Ctrl and the legacy Meta/Alt.
+    MAC_COMMAND = 4096;
+    LEFT_MAC_COMMAND = 8192;
+    RIGHT_MAC_COMMAND = 16384;
   }
   // LINT.ThenChange(
   //     composer/key_parser.cc,
@@ -551,6 +555,29 @@ message Context {
   // platform. Existing personalization may still be read, but text from this
   // context must not be persisted as new personalization.
   optional bool is_private_input = 1004 [default = false];
+
+  // Per-key platform eligibility for the local lexicon only. Never relaxes
+  // private, password, incognito or learning policy. Missing = ineligible.
+  // Pre-integration builds assigned two unrelated permissions to 1007.
+  // Neither old meaning may enable a feature on the other side of IPC.
+  reserved 1007;
+  optional bool local_lexicon_normal_input = 1008 [default = false];
+
+  // One-shot Windows typing feedback request. Never persisted, replayed, or
+  // passed through to the conversion engine. Absent means no request.
+  optional bool request_typing_sound = 1005 [default = false];
+
+  // Per-key presentation information from a client whose candidate UI is
+  // owned by the application. Such a UI exposes all_candidate_words as a
+  // flat, fixed-page list. Zero/absent selects the normal sliding viewport.
+  // This is not a persistent preference or a conversion/learning parameter.
+  optional uint32 app_owned_candidate_page_size = 1006 [default = 0];
+
+  // Both explicit empty Zenz fields came from a verified empty surrounding
+  // range with no selection. Only Mitsume may use this distinction, and only
+  // with a present, empty generic prefix. Never set for an access veto,
+  // fallback or failed read. This does not change Zenz fallback semantics.
+  optional bool verified_empty_surroundings = 1009 [default = false];
 
   // If this is true, suggestion feature is disabled regardless the
   // configuration.  If this is false, suggestion feature is followed
@@ -1324,7 +1351,58 @@ message Input {
   // Required for COMPARE_AND_SET_CONFIG. Full server snapshot, not UI state.
   optional mozc.config.Config expected_config = 20;
 
+  // Only on an explicit settings GET_CONFIG request.
+  optional bool request_local_lexicon_report = 21 [default = false];
+
   reserved 16;  // deprecated check_spelling_request
+}
+
+// Ephemeral status in the order of the accompanying Config.local_lexicon_ids.
+// No path, dictionary text, input or operating-system error is returned.
+message LocalLexiconReport {
+  enum State {
+    UNKNOWN_STATE = 0;
+    PENDING_READ = 1;
+    LOADED = 2;
+    EMPTY_SOURCE = 3;
+    UNAVAILABLE_SOURCE = 4;
+    RETRY_READ = 5;
+    OVER_LIMIT = 6;
+    INVALID_DATA = 7;
+    PAUSED_BY_CONFIG = 8;
+    TOTAL_LIMIT = 9;  // No external index was published for this set.
+  }
+  message Entry {
+    optional State state = 1;
+    optional bool using_previous = 2;
+    // Accepted source rows, before inflection and deduplication.
+    optional uint32 loaded_rows = 3;
+    // Last successful full read (including revalidation), never a GUI poll.
+    optional int64 last_sync_unix_ms = 4;
+  }
+  repeated Entry entries = 1;
+  // Only a generic diagnostic. No personal key, text, path or count.
+  optional bool context_entries_skipped = 2;
+
+  // Same order as the effective enabled sources in the returned config.
+  // Never include a path, OS error text, reading or candidate here.
+  message CandidateSource {
+    enum Problem {
+      OK = 0;
+      FILE_ERROR = 1;
+      READING_CHANGED_FILE = 2;
+      INVALID_ENCODING = 3;
+      INVALID_TSV = 4;
+      LIMIT_EXCEEDED = 5;
+    }
+    optional Problem problem = 1;
+    optional uint32 line = 2;
+    optional string resolved_charset = 3;
+    optional uint32 entry_count = 4;
+    // loaded with a problem means the last good snapshot is still served.
+    optional bool loaded = 5;
+  }
+  repeated CandidateSource candidate_sources = 3;
 }
 
 // Detailed information of Result.
@@ -1401,6 +1479,12 @@ message Preedit {
     // do not support a dedicated appearance can safely ignore this field and
     // continue to render the segment according to |annotation|.
     optional bool is_pending_roman = 7 [default = false];
+
+    // Presentation provenance for a retained ordinary Mozc live clause.
+    // A pending preview can contain both previously converted clauses and
+    // newly composed text. This flag does not imply focus, commit or a
+    // transliteration scope, and is not set on a synthetic Zenz correction.
+    optional bool is_stable_mozc_clause = 8 [default = false];
   }
 
   // The position of the first segment whose annotation is 'HIGHLIGHT'. Not set
@@ -1415,6 +1499,17 @@ message Preedit {
   // types another key or SessionCommand::STOP_KEY_TOGGLING is
   // received.
   optional bool is_toggleable = 4 [default = false];
+
+  // Presentation-only scope of script conversion for materialized conversion.
+  // Unspecified means no materialized-conversion scope. A pending preview
+  // may still style retained clauses using Segment.is_stable_mozc_clause.
+  enum TransliterationScope {
+    TRANSLITERATION_SCOPE_UNSPECIFIED = 0;
+    TRANSLITERATION_SCOPE_WHOLE = 1;
+    TRANSLITERATION_SCOPE_FOCUSED = 2;
+  }
+  optional TransliterationScope transliteration_scope = 5
+      [default = TRANSLITERATION_SCOPE_UNSPECIFIED];
 }
 
 message Status {
@@ -1464,7 +1559,7 @@ message DeletionRange {
   optional int32 length = 2;
 }
 
-// Next ID: 36
+// Next ID: 38
 message Output {
   optional uint64 id = 1 [jstype = JS_STRING];
 
@@ -1598,6 +1693,12 @@ message Output {
     CONFIG_UPDATE_UNKNOWN = 3;
   }
   optional ConfigUpdateResult config_update_result = 35;
+  optional LocalLexiconReport local_lexicon_report = 36;
+
+  // Explicit Command chords available for the displayed preedit. Each value
+  // is a KeyInformation (modifiers:16, special key:16, Unicode:32). Empty
+  // means pass through, including when connected to an older server.
+  repeated fixed64 mac_command_binding = 37 [packed = true];
 
   reserved 19;  // Deprecated storage_entry
   reserved 20;  // Deprecated cloud_sync_status

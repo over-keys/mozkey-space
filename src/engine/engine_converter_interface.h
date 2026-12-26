@@ -44,12 +44,15 @@
 #include "composer/composer.h"
 #include "converter/converter_interface.h"
 #include "converter/segments.h"
+#include "mitsume/evidence.h"
 #include "protocol/commands.pb.h"
 #include "protocol/config.pb.h"
 #include "transliteration/transliteration.h"
 
 namespace mozc {
 namespace engine {
+
+class MitsumeRanking;
 
 struct ConversionPreferences {
   bool use_history;
@@ -77,6 +80,14 @@ struct ConversionPreferences {
   // Live conversion must not select an exact CANDIDATE_ONLY English spelling.
   // Ordinary explicit conversion and suggestion do not set this option.
   bool prevent_candidate_only_english_auto_selection = false;
+
+  // Session hands off the prepared conversion only once, before publishing
+  // the first result. Never put it in persistent preferences or Undo state.
+  std::shared_ptr<MitsumeRanking> mitsume_ranking;
+  std::shared_ptr<const mitsume::Evidence> mitsume_evidence;
+
+  // One validated foreground operation. Never persist this flag.
+  bool local_lexicon = false;
 };
 
 // Class handling ConverterInterface with a session state.  This class
@@ -100,11 +111,27 @@ class EngineConverterInterface {
   // Indicate if the conversion session is active or not.  In general,
   // Convert functions make it active and Cancel, Reset and Commit
   // functions make it deactive.
+  virtual bool HasLocalPin(absl::string_view) const { return false; }
+  virtual bool IsSuppressedPair(absl::string_view, absl::string_view) const {
+    return false;
+  }
+  virtual bool HasLocalLexiconView() const { return false; }
+  virtual bool LocalLexiconCurrent(
+      const config::Config* event = nullptr) const {
+    return true;
+  }
+
   virtual bool IsActive() const = 0;
 
   // Return the default conversion preferences to be used for custom
   // conversion.
   virtual const ConversionPreferences& conversion_preferences() const = 0;
+
+  // Optional speculative conversion for direct scoring. Disabled by default.
+  virtual std::shared_ptr<MitsumeRanking> PrepareMitsume(
+      const composer::Composer& composer, const commands::Context& context) const {
+    return nullptr;
+  }
 
   // Sends a conversion request to the converter.
   virtual bool Convert(const composer::Composer& composer,
@@ -401,6 +428,13 @@ class EngineConverterInterface {
     return false;
   }
 
+  // Build disposable editing units from the selected, visible conversion.
+  // A false return leaves the caller on the ordinary deletion path.
+  virtual bool BuildLiveBackspacePreedit(const commands::Preedit&,
+                                          commands::Preedit*) const {
+    return false;
+  }
+
   // Retrieves proper-noun lexical spans of the currently selected normal
   // Mozc conversion, with absolute UTF-8 byte offsets in the full reading
   // and selected surface.  False means no trustworthy snapshot is available.
@@ -456,11 +490,25 @@ class EngineConverterInterface {
   virtual void SegmentFocusLeftEdge() = 0;
 
   // Resize the focused segment.
+  // Explicit width keys carry a fresh eligibility decision from Session.
+  // Unqualified, internal and legacy calls stay on the ordinary path.
+  virtual void ResizeAtKey(const composer::Composer& composer, bool expand,
+                           bool /*eligible*/) {
+    if (expand) SegmentWidthExpand(composer);
+    else SegmentWidthShrink(composer);
+  }
+
   virtual void SegmentWidthExpand(const composer::Composer& composer) = 0;
   virtual void SegmentWidthShrink(const composer::Composer& composer) = 0;
 
   // Move the focus of candidates.
   virtual void CandidateNext(const composer::Composer& composer) = 0;
+  // The event is borrowed for an optional new prediction only. Callers
+  // without a current grant retain ordinary candidate navigation.
+  virtual void CandidateNextAtKey(const composer::Composer& composer,
+                                  const commands::Context* current) {
+    CandidateNext(composer);
+  }
   virtual void CandidateNextPage() = 0;
   virtual void CandidatePrev() = 0;
   virtual void CandidatePrevPage() = 0;
@@ -482,7 +530,10 @@ class EngineConverterInterface {
   virtual void CandidateMoveToPageIndex(size_t index) = 0;
   // Move the focus to the candidate represented by the shortcut.  If
   // the shortcut is not bound with any candidate, false is returned.
-  virtual bool CandidateMoveToShortcut(char shortcut) = 0;
+  // A nonzero app-owned page size refers to the flattened all_candidate_words
+  // list, not to the engine-owned candidate window.
+  virtual bool CandidateMoveToShortcut(char shortcut,
+                                       size_t app_owned_page_size = 0) = 0;
 
   // Operation for the candidate list.
   virtual void SetCandidateListVisible(bool visible) = 0;
@@ -526,6 +577,16 @@ class EngineConverterInterface {
     if (results != nullptr) {
       results->clear();
     }
+  }
+
+  // Return the assigned row even on a short page. A hidden list or an
+  // unassigned key must be handled as ordinary text input.
+  virtual std::optional<size_t> CandidateShortcutIndex(char shortcut) const {
+    return std::nullopt;
+  }
+  // A group header and a command must never be submitted as text.
+  virtual bool CanCommitShortcutSelection(size_t app_owned_page_size) const {
+    return false;
   }
 };
 

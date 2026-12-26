@@ -46,7 +46,9 @@
 #include "absl/time/time.h"
 #include "composer/composer.h"
 #include "composer/table.h"
+#include "engine/engine_converter_interface.h"
 #include "engine/engine_interface.h"
+#include "mitsume/worker.h"
 #include "protocol/commands.pb.h"
 #include "protocol/config.pb.h"
 #include "session/ime_context.h"
@@ -85,7 +87,9 @@ struct ZenzProjectedLearningSegment {
 
 class Session {
  public:
-  explicit Session(const EngineInterface& engine);
+  explicit Session(const EngineInterface& engine,
+                   std::shared_ptr<mitsume::Worker> worker = nullptr);
+  ~Session();
   Session(const Session&) = delete;
   Session& operator=(const Session&) = delete;
 
@@ -189,7 +193,7 @@ class Session {
   bool MoveCursorToEnd(mozc::commands::Command* command);
   bool MoveCursorToBeginning(mozc::commands::Command* command);
   bool MoveCursorTo(mozc::commands::Command* command);
-  bool Convert(mozc::commands::Command* command);
+  bool Convert(mozc::commands::Command* command, bool explicit_key = false);
   // Starts conversion not using user history.  This is used for debugging.
   bool ConvertWithoutHistory(mozc::commands::Command* command);
   bool ConvertNext(mozc::commands::Command* command);
@@ -280,6 +284,8 @@ class Session {
   bool ReportBug(mozc::commands::Command* command);
 
   void SetConfig(std::shared_ptr<const mozc::config::Config> config);
+  // For published ConfigHandler snapshots (no mutable aliases).
+  void SetConfigSnapshot(std::shared_ptr<const mozc::config::Config> config);
 
   void SetKeyMapManager(
       std::shared_ptr<const mozc::keymap::KeyMapManager> key_map_manager);
@@ -321,6 +327,9 @@ class Session {
  private:
   friend class SessionTestPeer;
 
+  void SetConfigInternal(std::shared_ptr<const mozc::config::Config> config,
+                         bool immutable_snapshot);
+
   struct PassiveSuggestionSnapshot {
     commands::CandidateWindow candidate_window;
     std::unique_ptr<ImeContext> context;
@@ -334,6 +343,44 @@ class Session {
   std::string pending_command_sequence_key_;
 
   std::unique_ptr<ImeContext> context_;
+
+  // Never cloned into an Undo context or a passive suggestion snapshot.
+  struct PendingMitsume {
+    mitsume::Worker::Ticket ticket;
+    mitsume::Query query;
+    std::shared_ptr<engine::MitsumeRanking> ranking;
+    mitsume::Worker::Deadline live_limit{};
+    bool edited = false;
+  };
+  std::shared_ptr<mitsume::Worker> mitsume_worker_;
+  std::optional<PendingMitsume> pending_mitsume_;
+  bool preceding_includes_preedit_ = false;
+  // Edits away from the end and explicit reading holds may only prepare
+  // new paths at the next Space. No old ranking survives either edit.
+  bool prepare_on_space_ = false;
+  bool CanUseMitsume(const commands::Input& input) const;
+  std::optional<mitsume::Query> MitsumeQuery(
+      const commands::Input& input) const;
+  bool MayUseLocalZenz(const commands::Input& input) const;
+  void InvalidateLocalWork();
+  bool CurrentSuggestion(const ImeContext& source,
+                         const commands::Input* event = nullptr) const;
+  // Action guard. A permanently expired view is canceled on rejection.
+  bool CheckPrediction(const commands::Input& input);
+  bool AllowLocalSuggestion(const commands::Input& input) const;
+  bool PredictWithLocalPermission(const commands::Input& input, bool live);
+  void PrepareMitsume(const commands::Input& input, bool on_space = false);
+  bool HasIncompleteMitsumeReading(const commands::Input& input,
+                                   absl::string_view key) const;
+  bool ScheduleEditedReading(commands::Command* command);
+  bool DeferMitsumePreview(commands::Command* command);
+  void ScheduleMitsumePreview(uint32_t delay_ms);
+  uint32_t NextLiveDelay(uint32_t delay_ms) const;
+  void DiscardMitsume();
+  void UpdateCompositionDirection(const commands::Context& context);
+  void TakeMitsume(const commands::Input& input,
+                   engine::ConversionPreferences* preferences,
+                   mitsume::Worker::Deadline deadline = {});
 
   // Captured at session creation, independent of per-command capabilities
   // and ImeContext snapshots used by Undo.
@@ -361,7 +408,7 @@ class Session {
   // or delayed response still leaves an explicitly requested Mozc conversion.
   bool manual_zenz_commit_on_next_input_ = false;
 
-  // True while a live conversion request has been scheduled but not applied yet.
+  // A pending display can also be held without a timer after Backspace.
   bool live_conversion_pending_ = false;
 
   // Monotonically increasing generation used to ignore stale delayed callbacks.
@@ -447,6 +494,10 @@ class Session {
     // spans may survive a later converter re-segmentation as long as their
     // reading still matches the current composition at the same position.
     std::vector<StablePresentationSpan> stable_spans;
+
+    // Absent for ordinary input. Zero holds the display until the next
+    // operation. A positive delay resumes live conversion after an edit.
+    std::optional<uint32_t> backspace_delay_msec;
   };
   std::optional<PendingLiveConversionPresentation>
       pending_live_conversion_presentation_;
@@ -503,6 +554,8 @@ class Session {
   std::vector<std::string> pending_reranked_preedit_commit_segment_keys_;
 
   struct PendingZenzLiveCorrection {
+    bool local_view = false;
+    bool local_live = false;
     uint32_t generation = 0;
     std::string key;
     std::string left_context;
@@ -648,6 +701,7 @@ class Session {
       const EngineInterface& engine) const;
 
   void PushUndoContext();
+  void PushUndoSnapshot(std::unique_ptr<ImeContext> snapshot);
   void PushDirectCommitUndoContext();
   void PopUndoContext();
   bool ShouldRevertConverterOnUndo() const;
@@ -668,6 +722,7 @@ class Session {
   // Some code treats empty Status and default Status differently so
   // we don't want to create a new Status instance if not required.
   void MaybeSetUndoStatus(commands::Command* command) const;
+  void SetTransliterationPresentationScope(commands::Command* command) const;
 
   // Return true if full width space is preferred in the given new input
   // state than half width space. When |input| does not have new input mode,
@@ -685,6 +740,11 @@ class Session {
       const composer::Composer& composer,
       const commands::Context& context,
       absl::string_view reason);
+
+  bool IsLiveCompositionConversion() const;
+  bool PrepareLiveCompositionTransliteration();
+  bool FinishTransliteration(mozc::commands::Command* command, bool converted,
+                             bool from_live_composition);
 
   bool ConvertToTransliteration(
       mozc::commands::Command* command,
@@ -740,9 +800,10 @@ class Session {
   void PromoteOrdinaryZenzConversionForCandidateSelection(
       const mozc::commands::Command& command);
 
-  // If the command is a shortcut to select a candidate from a list,
-  // Process it and return true, otherwise return false.
-  bool MaybeSelectCandidate(mozc::commands::Command* command);
+  // A handled shortcut writes its final output, including any commit.
+  bool MaybeSelectCandidate(mozc::commands::Command* command,
+                            bool allow_commit);
+  bool FinishCandidateCommit(mozc::commands::Command* command);
 
   // Live conversion.
   bool MaybeStartLiveConversion(mozc::commands::Command* command);
@@ -756,6 +817,11 @@ class Session {
       PassiveSuggestionSnapshot* held_suggestion = nullptr);
   bool ApplyDelayedLiveConversion(mozc::commands::Command* command);
   bool IgnoreStaleDelayedLiveConversion(mozc::commands::Command* command);
+  bool IsLiveBackspacePending() const;
+  void CancelLiveBackspace();
+  std::optional<PendingLiveConversionPresentation> PrepareLiveBackspace(
+      const commands::Context& input_context, std::string* expected_key,
+      std::string* expected_raw);
   void CancelPendingLiveConversion();
   void ClearLiveConversionState();
   void CancelLiveConversionForEditing();
@@ -780,7 +846,8 @@ class Session {
       const mozc::commands::Input& input,
       mozc::commands::Output* output);
   bool AttachCachedLiveConversionSuggestionCandidateWindow(
-      mozc::commands::Output* output);
+      mozc::commands::Output* output,
+      const mozc::commands::Input* event = nullptr);
   bool CommitLiveConversionResult(mozc::commands::Command* command);
   std::pair<std::string, std::string>
   GetPendingLiveConversionDisplayCommitStrings() const;
@@ -959,6 +1026,14 @@ class Session {
 
   bool SendKeyDirectInputState(mozc::commands::Command* command);
   bool SendKeyPrecompositionState(mozc::commands::Command* command);
+  bool LookupComposition(const commands::KeyEvent& key,
+                         keymap::CommandSequence* sequence) const;
+  bool LookupConversion(const commands::KeyEvent& key, bool is_prediction,
+                        bool live_keymap_active, bool zenz_visible,
+                        bool* specialized, keymap::CommandSequence* sequence) const;
+  bool CanHandleMacCommand(const commands::KeyEvent& key,
+                           const commands::Context& context) const;
+  void AttachMacCommandBindings(commands::Command* command) const;
   bool SendKeyCompositionState(mozc::commands::Command* command);
   bool SendKeyConversionState(mozc::commands::Command* command);
 
@@ -979,7 +1054,7 @@ class Session {
   void EnsureIMEIsOn();
 
   bool ConvertInternal(mozc::commands::Command* command,
-                       bool allow_zenz_correction);
+                       bool allow_zenz_correction, bool explicit_key = false);
 
   // return true if |key_event| is a triggering key_event of
   // AutoIMEConversion.
