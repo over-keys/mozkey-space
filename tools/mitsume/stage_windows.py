@@ -1,7 +1,7 @@
 # Copyright 2026 Mozkey contributors
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Stage and inspect the pinned Nano development MSI on Windows x64."""
+"""Stage and inspect the pinned Nano and Medium development MSI on Windows x64."""
 
 import argparse
 import ctypes
@@ -12,6 +12,8 @@ import subprocess
 import tempfile
 
 import build_worker as mw
+from fetch_models import model_inputs
+from pack_medium import PACKED_SHA256
 from stage_macos import digest, require
 
 ROOT = mw.TOOLS.parents[1]
@@ -30,6 +32,8 @@ FILE_IDS = {
     "Mitsumemozkey_mitsume_worker_exe_File": STAGE / WORKER,
     **{f"Mitsumenano_{name.replace('.', '_')}_File": STAGE / "nano" / name
        for name in mw.NANO_FILES},
+    **{f"Mitsumemedium_{name.replace('.', '_')}_File": STAGE / "medium" / name
+       for name in mw.MEDIUM_FILES},
     "MitsumeNoticesFile": STAGE / "licenses/Mitsume-notices.txt",
     "Mitsumelicenses_mitsume_LICENSE_txt_File": STAGE / "licenses/mitsume-LICENSE.txt",
     "Mitsumelicenses_ggml_LICENSE_txt_File": STAGE / "licenses/ggml-LICENSE.txt",
@@ -41,7 +45,7 @@ FILE_IDS = {
 def stage():
     for relative, expected in ZENZ_FILES.items():
         require(digest(ZROOT / relative) == expected, f"Zenz asset differs: {relative}")
-    require(not any((STAGE / n).exists() for n in (WORKER, "nano", "licenses")),
+    require(not any((STAGE / n).exists() for n in (WORKER, "nano", "medium", "licenses")),
             "Use a clean checkout: Mitsume inputs already exist")
     with tempfile.TemporaryDirectory(prefix="mitsume-ci-") as tmp:
         work = Path(tmp).resolve()
@@ -61,25 +65,25 @@ def stage():
         subprocess.run(["cargo", "fetch", "--locked", "--target",
                         "x86_64-pc-windows-msvc"], cwd=engine, check=True)
         nano = work / "nano"
-        nano.mkdir()
-        for name, expected in mw.NANO_FILES.items():
-            url = f"https://huggingface.co/sizumita/mitsume-v1-nano/resolve/{mw.NANO}/{name}"
-            subprocess.run(["curl.exe", "-q", "-fsSL", "--proto", "=https",
-                            "--proto-redir", "=https", "--retry", "3",
-                            "--connect-timeout", "20", "--max-time", "300",
-                            "-o", str(nano / name), url], check=True)
-            require(digest(nano / name) == expected, f"Unexpected download: {name}")
+        medium = work / "medium-original"
+        packed_medium = work / "medium"
+        model_inputs(nano, "nano", curl="curl.exe")
+        model_inputs(medium, "medium", curl="curl.exe")
         subprocess.run([sys.executable, str(mw.TOOLS / "build_worker.py"),
                         "--engine", str(engine), "--nano", str(nano),
+                        "--medium", str(medium), "--packed-medium-out", str(packed_medium),
                         "--licenses", str(work / "licenses"),
                         "--output", str(work / WORKER)], check=True)
         STAGE.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(work / WORKER, STAGE / WORKER)
         shutil.copytree(nano, STAGE / "nano")
+        shutil.copytree(packed_medium, STAGE / "medium")
         shutil.copytree(work / "licenses", STAGE / "licenses")
 
 
 def verify(package):
+    require(digest(STAGE / "medium/model.safetensors") == PACKED_SHA256,
+            "Packaged Medium input differs from the reference quantized weights")
     # Read the File table directly; do not install or run MSI custom actions.
     msi = ctypes.WinDLL("msi.dll")
     handle = ctypes.c_uint

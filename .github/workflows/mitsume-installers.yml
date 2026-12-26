@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/mitsume-installers.yml'
       - 'tools/mitsume/stage_windows.py'
+      - 'tools/mitsume/fetch_models.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -103,7 +104,7 @@ jobs:
           Write-Host "Prepared CRT redist directory:"
           Get-ChildItem $expectedDir | Select-Object FullName
 
-      - name: Stage pinned Nano worker and licenses
+      - name: Stage pinned Nano and Medium worker and licenses
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -121,7 +122,7 @@ jobs:
         working-directory: src
         env:
           ANDROID_NDK_HOME: ""
-        run: bazelisk build --config=oss_windows --config=release_build --define=mozkey_mitsume_nano=1 //:package
+        run: bazelisk build --config=oss_windows --config=release_build --define=mozkey_mitsume_nano=1 --define=mozkey_mitsume_medium=1 //:package
 
       - name: Inspect MSI and record checksum
         shell: pwsh
@@ -130,14 +131,14 @@ jobs:
           python tools/mitsume/stage_windows.py --verify-msi src/bazel-bin/win32/installer/Mozc64.msi
           if ($LASTEXITCODE -ne 0) { throw "MSI validation failed" }
           New-Item -ItemType Directory -Path dist-mitsume | Out-Null
-          $name = "mozkey-space-mitsume-windows-x64.msi"
+          $name = "mozkey-space-mitsume-nano-medium-windows-x64.msi"
           Copy-Item src/bazel-bin/win32/installer/Mozc64.msi "dist-mitsume/$name"
           $digest = (Get-FileHash "dist-mitsume/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$digest  $name" | Set-Content -Encoding ascii dist-mitsume/SHA256SUMS.txt
 
       - uses: actions/upload-artifact@v6
         with:
-          name: mozkey-space-mitsume-windows-x64
+          name: mozkey-space-mitsume-nano-medium-windows-x64
           path: dist-mitsume/
           if-no-files-found: error
 
@@ -175,7 +176,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(uname -m)" = arm64
-          python3 tools/mitsume/stage_macos.py
+          python3 tools/mitsume/fetch_models.py medium "$RUNNER_TEMP/mitsume-medium"
+          python3 tools/mitsume/stage_macos.py --medium "$RUNNER_TEMP/mitsume-medium"
           runtime="$RUNNER_TEMP/mozkey-mitsume-zenz-runtime"
           src/mac/installer/zenz_runtime/build_universal_runtime.zsh "$runtime"
           src/mac/installer/zenz_runtime/stage_runtime_assets.zsh "$runtime"
@@ -187,16 +189,16 @@ jobs:
           set -euo pipefail
           flags=(--config=oss_macos --config=release_build --macos_cpus=arm64
             --define=macos_mitsume_runtime=1 --define=macos_zenz_runtime=1
-            --define=MOZKEY_INSTALLABLE=1)
+            --define=mozkey_mitsume_medium=1 --define=MOZKEY_INSTALLABLE=1)
           bazelisk build "${flags[@]}" //mac:package //mitsume:nano_process_test
-          python3 ../tools/mitsume/verify_macos.py --zenz bazel-bin/mac/Mozc.pkg bazel-bin/mitsume/nano_process_test
+          python3 ../tools/mitsume/verify_macos.py --zenz --medium bazel-bin/mac/Mozc.pkg bazel-bin/mitsume/nano_process_test
           mkdir ../dist-mitsume
-          cp bazel-bin/mac/Mozc.pkg ../dist-mitsume/mozkey-space-mitsume-macos-arm64.pkg
+          cp bazel-bin/mac/Mozc.pkg ../dist-mitsume/mozkey-space-mitsume-nano-medium-macos-arm64.pkg
           cd ../dist-mitsume
-          shasum -a 256 mozkey-space-mitsume-macos-arm64.pkg > SHA256SUMS.txt
+          shasum -a 256 mozkey-space-mitsume-nano-medium-macos-arm64.pkg > SHA256SUMS.txt
 
       - uses: actions/upload-artifact@v6
         with:
-          name: mozkey-space-mitsume-macos-arm64
+          name: mozkey-space-mitsume-nano-medium-macos-arm64
           path: dist-mitsume/
           if-no-files-found: error

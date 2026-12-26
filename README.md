@@ -15,9 +15,10 @@
 Mitsume は初期設定でオフです。オンにすると初回の Space 変換で Mozc
 候補を並べ替え、Zenz もオンならその結果を Zenz が補正します。
 Mitsume だけ試す場合は Zenz をオフにしてください。
-Mitsume Nano と従来の Zenz 3.2 を同梱した検証用インストーラーは、
+Mitsume Nano・Medium と従来の Zenz 3.2 を同梱した検証用インストーラーは、
 [GitHub Actions](https://github.com/over-keys/mozkey-space/actions/workflows/mitsume-installers.yml) の成功した実行からダウンロードできます。
 対象は Windows x64（未署名 MSI）と Apple Silicon Mac（未公証 PKG）です。正式リリースではありません。
+Mitsume をオンにすると「入力補助」で Nano と Medium を選べます。Windows x64 の Medium は軽量化した Q8 版です。
 [本家の設計資料](docs/design_doc/mitsume_unified_ranking.md)
 
 ## ダウンロード
